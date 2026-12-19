@@ -1023,92 +1023,118 @@ async function runStreamingChat(prompt) {
   $("stopBtn").hidden = false;
   setRunIndicator("WAKING_DO", "streaming");
 
+  const MAX_AUTO_CONTINUES = 6;
+  let nextPayload = { prompt };
+
   try {
-    const resp = await fetch("/api/chat", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: apiHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ prompt }),
-      signal: ac.signal,
-    });
+    for (let hop = 0; hop <= MAX_AUTO_CONTINUES; hop++) {
+      let continueInfo = null;
 
-    if (resp.status === 401) {
-      openAuthModal();
-      throw new Error("Unauthorized — enter operator access key");
-    }
-    if (!resp.ok) {
-      const errData = await resp.json().catch(() => ({}));
-      throw new Error(errData.error || `HTTP ${resp.status}`);
-    }
+      const resp = await fetch("/api/chat", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: apiHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(nextPayload),
+        signal: ac.signal,
+      });
 
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let currentEvent = "message";
+      if (resp.status === 401) {
+        openAuthModal();
+        throw new Error("Unauthorized — enter operator access key");
+      }
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${resp.status}`);
+      }
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let currentEvent = "message";
 
-      for (const rawLine of lines) {
-        const line = rawLine.replace(/\r$/, "");
-        if (line.startsWith("event:")) {
-          currentEvent = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          const payloadStr = line.slice(5).trim();
-          if (!payloadStr) continue;
-          let payload;
-          try {
-            payload = JSON.parse(payloadStr);
-          } catch {
-            continue;
-          }
-          if (currentEvent === "meta") {
-            turn.modelMeta.textContent = `${payload.provider || ""} / ${payload.model || ""}`;
-            setRunIndicator("THINKING", payload.model || "");
-          } else if (currentEvent === "thinking_delta") {
-            accThinking += payload.text || "";
-            turn.thinkingBox.hidden = false;
-            turn.thinkPre.textContent = accThinking;
-          } else if (currentEvent === "text_delta") {
-            accText += payload.text || "";
-            renderMarkdown(turn.body, accText);
-            scrollToBottom();
-          } else if (currentEvent === "tool_start") {
-            setRunIndicator("TOOL_CALL", payload.name || "");
-            const tl = createToolLogLine(payload.name || "tool", payload.arguments, Boolean(payload.is_mcp));
-            toolLines.set(payload.id, tl);
-            turn.toolStack.appendChild(tl.details);
-            scrollToBottom();
-          } else if (currentEvent === "tool_end") {
-            const tl = toolLines.get(payload.id);
-            if (tl) {
-              tl.details.classList.remove("running");
-              if (payload.is_error) tl.details.classList.add("err");
-              const parts = [];
-              if (payload.duration_ms) parts.push(`${payload.duration_ms}ms`);
-              if (payload.indexed && payload.bytes_saved) parts.push(`BM25 -${formatBytes(payload.bytes_saved)}`);
-              parts.push(payload.is_error ? "error" : "ok");
-              tl.meta.textContent = parts.join(" · ");
-              tl.outPre.textContent = payload.output || "(empty)";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, "");
+          if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            const payloadStr = line.slice(5).trim();
+            if (!payloadStr) continue;
+            let payload;
+            try {
+              payload = JSON.parse(payloadStr);
+            } catch {
+              continue;
             }
-            setRunIndicator("THINKING", statusCache?.config?.model || "");
-          } else if (currentEvent === "done") {
-            if (payload.text) renderMarkdown(turn.body, payload.text);
-          } else if (currentEvent === "error") {
-            appendErrorMessage(payload.error || "Unknown stream error");
+            if (currentEvent === "meta") {
+              turn.modelMeta.textContent = `${payload.provider || ""} / ${payload.model || ""}`;
+              setRunIndicator("THINKING", payload.model || "");
+            } else if (currentEvent === "thinking_delta") {
+              accThinking += payload.text || "";
+              turn.thinkingBox.hidden = false;
+              turn.thinkPre.textContent = accThinking;
+            } else if (currentEvent === "text_delta") {
+              accText += payload.text || "";
+              renderMarkdown(turn.body, accText);
+              scrollToBottom();
+            } else if (currentEvent === "tool_start") {
+              setRunIndicator("TOOL_CALL", payload.name || "");
+              const tl = createToolLogLine(payload.name || "tool", payload.arguments, Boolean(payload.is_mcp));
+              toolLines.set(payload.id, tl);
+              turn.toolStack.appendChild(tl.details);
+              scrollToBottom();
+            } else if (currentEvent === "tool_end") {
+              const tl = toolLines.get(payload.id);
+              if (tl) {
+                tl.details.classList.remove("running");
+                if (payload.is_error) tl.details.classList.add("err");
+                const parts = [];
+                if (payload.duration_ms) parts.push(`${payload.duration_ms}ms`);
+                if (payload.indexed && payload.bytes_saved) parts.push(`BM25 -${formatBytes(payload.bytes_saved)}`);
+                parts.push(payload.is_error ? "error" : "ok");
+                tl.meta.textContent = parts.join(" · ");
+                tl.outPre.textContent = payload.output || "(empty)";
+              }
+              setRunIndicator("THINKING", statusCache?.config?.model || "");
+            } else if (currentEvent === "continue") {
+              continueInfo = payload;
+              const ck = createToolLogLine("edge_checkpoint", { subrequests: payload.subrequests, steps_done: payload.steps_done }, false);
+              ck.details.classList.remove("running");
+              ck.meta.textContent = `${payload.subrequests} subreq · fresh invocation`;
+              ck.outPre.textContent = "Checkpointed WASM state before Cloudflare subrequest cap; seamlessly resuming in a fresh edge invocation.";
+              turn.toolStack.appendChild(ck.details);
+              setRunIndicator("WAKING_DO", "resuming");
+              scrollToBottom();
+            } else if (currentEvent === "done") {
+              if (payload.text) {
+                accText = accText && hop > 0 && !payload.text.startsWith(accText) ? `${accText}\n\n${payload.text}` : payload.text;
+                renderMarkdown(turn.body, accText);
+              }
+            } else if (currentEvent === "error") {
+              appendErrorMessage(payload.error || "Unknown stream error");
+            }
           }
         }
       }
+
+      if (!continueInfo) break;
+      if (hop === MAX_AUTO_CONTINUES) {
+        appendErrorMessage("Reached max automatic edge continuations for this turn. Send 'continue' to keep going.");
+        break;
+      }
+      nextPayload = { continue: true, steps_done: continueInfo.steps_done || 0 };
     }
   } catch (err) {
     if (err.name === "AbortError") {
       toast("Generation aborted");
     } else {
-      turn.el.remove();
+      if (!accText && toolLines.size === 0) turn.el.remove();
       appendErrorMessage(err.message);
     }
   } finally {

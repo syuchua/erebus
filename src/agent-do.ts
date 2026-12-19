@@ -207,10 +207,15 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+const SUBREQUEST_SOFT_BUDGET = 34;
+const CONTINUE_CHECKPOINT_PROMPT =
+  "[Edge continuation checkpoint: resume directly from the tool results above and complete the user's request without repeating completed tool calls.]";
+
 export class ErebusAgent extends DurableObject<Env> {
   private sql: SqlStorage;
   private turnBusy = false;
   private runState: AgentRunState = "IDLE";
+  private mcpPool = new Map<string, { url: string; token: string; client: ZpiMcpClient; connectedAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -486,7 +491,7 @@ export class ErebusAgent extends DurableObject<Env> {
   // Ephemeral WASM Session Hydration (Zero-cost Hibernation)
   // -------------------------------------------------------------------------
 
-  private async openHydratedSession(): Promise<{
+  private async openHydratedSession(onSubrequest?: (count: number) => void): Promise<{
     rt: ZpiWasmRuntime;
     session: ZpiWasmSession;
     cfg: AgentConfig;
@@ -499,7 +504,7 @@ export class ErebusAgent extends DurableObject<Env> {
         hint?: string;
       }>;
     }>;
-    mcpStatus: Array<{ name: string; ok: boolean; tools: number; error?: string }>;
+    mcpStatus: Array<{ name: string; ok: boolean; tools: number; cached?: boolean; error?: string }>;
   }> {
     const rt = await getWasmRuntime();
     const cfg = this.loadConfig();
@@ -559,31 +564,62 @@ export class ErebusAgent extends DurableObject<Env> {
         hint?: string;
       }>;
     }> = [];
-    const mcpStatus: Array<{ name: string; ok: boolean; tools: number; error?: string }> = [];
+    const mcpStatus: Array<{ name: string; ok: boolean; tools: number; cached?: boolean; error?: string }> = [];
+
+    const connectFreshMcp = async (srv: McpServerRow, signal?: AbortSignal): Promise<ZpiMcpClient> => {
+      onSubrequest?.(3); // initialize + notifications/initialized + tools/list
+      const client = new ZpiMcpClient(rt, {
+        url: srv.url,
+        token: srv.token,
+        namespace: srv.name,
+        clientName: "erebus-edge",
+      });
+      await client.connect({ signal });
+      this.mcpPool.set(srv.name, { url: srv.url, token: srv.token, client, connectedAt: Date.now() });
+      return client;
+    };
 
     await Promise.all(
       servers.map(async (srv) => {
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), 8_000);
         try {
-          const client = new ZpiMcpClient(rt, {
-            url: srv.url,
-            token: srv.token,
-            namespace: srv.name,
-            clientName: "erebus-edge",
-          });
-          await client.connect({ signal: ac.signal });
-          const binding = client.attachToSession(session, { namespace: srv.name });
+          const pooled = this.mcpPool.get(srv.name);
+          const canReuse =
+            pooled &&
+            pooled.url === srv.url &&
+            pooled.token === srv.token &&
+            pooled.client.tools.length > 0 &&
+            Date.now() - pooled.connectedAt < 10 * 60 * 1000;
+
+          let client = canReuse ? pooled.client : await connectFreshMcp(srv, ac.signal);
+          let binding = client.attachToSession(session, { namespace: srv.name });
           mcpClients.push(client);
           mcpRouters.push({
-            isMcpTool: binding.isMcpTool,
+            isMcpTool: (name) => binding.isMcpTool(name),
             executeTool: async (call) => {
-              const r = await binding.executeTool(call);
-              return typeof r === "string" ? { output: r, is_error: false } : r;
+              onSubrequest?.(1);
+              try {
+                const r = await binding.executeTool(call);
+                return typeof r === "string" ? { output: r, is_error: false } : r;
+              } catch (firstErr) {
+                // Retry once with a fresh MCP handshake if pooled session expired.
+                this.mcpPool.delete(srv.name);
+                try {
+                  client = await connectFreshMcp(srv);
+                  binding = client.attachToSession(session, { namespace: srv.name });
+                  onSubrequest?.(1);
+                  const r2 = await binding.executeTool(call);
+                  return typeof r2 === "string" ? { output: r2, is_error: false } : r2;
+                } catch {
+                  throw firstErr;
+                }
+              }
             },
           });
-          mcpStatus.push({ name: srv.name, ok: true, tools: binding.registered.length });
+          mcpStatus.push({ name: srv.name, ok: true, tools: binding.registered.length, cached: Boolean(canReuse) });
         } catch (err) {
+          this.mcpPool.delete(srv.name);
           const msg = err instanceof Error ? err.message : String(err);
           mcpStatus.push({ name: srv.name, ok: false, tools: 0, error: msg });
         } finally {
@@ -595,8 +631,9 @@ export class ErebusAgent extends DurableObject<Env> {
     return { rt, session, cfg, mcpClients, mcpRouters, mcpStatus };
   }
 
-  private async closeMcpClients(clients: ZpiMcpClient[]): Promise<void> {
-    await Promise.all(clients.map((c) => c.close().catch(() => {})));
+  private async closeMcpClients(_clients: ZpiMcpClient[]): Promise<void> {
+    // Connections stay pooled in `this.mcpPool` while the DO is warm to save
+    // 4 subrequests per MCP server per turn (handshake + close).
   }
 
   // -------------------------------------------------------------------------
@@ -1365,13 +1402,15 @@ export class ErebusAgent extends DurableObject<Env> {
       const res = s.getMessages({ limit, includeSystem: false });
       return {
         total: res.total,
-        messages: res.messages.map((m) => ({
-          role: m.role,
-          text: m.text,
-          ...(m.thinking ? { thinking: m.thinking } : {}),
-          ...(m.tool_name ? { tool_name: m.tool_name } : {}),
-          ...(m.is_error ? { is_error: m.is_error } : {}),
-        })),
+        messages: res.messages
+          .filter((m) => !(m.role === "user" && m.text === CONTINUE_CHECKPOINT_PROMPT))
+          .map((m) => ({
+            role: m.role,
+            text: m.text,
+            ...(m.thinking ? { thinking: m.thinking } : {}),
+            ...(m.tool_name ? { tool_name: m.tool_name } : {}),
+            ...(m.is_error ? { is_error: m.is_error } : {}),
+          })),
       };
     } finally {
       s.destroy();
@@ -1580,6 +1619,7 @@ export class ErebusAgent extends DurableObject<Env> {
       enabled,
       now,
     );
+    this.mcpPool.delete(cleanName);
     this.logActivity("mcp", `Configured MCP server "${cleanName}" (${u.host})`);
     return { name: cleanName, url: u.href, has_token: Boolean(token), enabled: enabled === 1, created_at: now };
   }
@@ -1588,6 +1628,7 @@ export class ErebusAgent extends DurableObject<Env> {
     const existing = this.sql.exec<{ name: string }>("SELECT name FROM mcp_servers WHERE name = ?", name).toArray();
     if (existing.length === 0) return false;
     this.sql.exec("DELETE FROM mcp_servers WHERE name = ?", name);
+    this.mcpPool.delete(name);
     this.logActivity("mcp", `Removed MCP server "${name}"`);
     return true;
   }
@@ -1744,16 +1785,18 @@ export class ErebusAgent extends DurableObject<Env> {
     if (this.turnBusy) {
       return Response.json({ error: "Erebus is already running a turn." }, { status: 409 });
     }
-    let body: { prompt?: string };
+    let body: { prompt?: string; continue?: boolean; steps_done?: number };
     try {
-      body = (await request.json()) as { prompt?: string };
+      body = (await request.json()) as { prompt?: string; continue?: boolean; steps_done?: number };
     } catch {
       return Response.json({ error: "Invalid JSON body" }, { status: 400 });
     }
-    const prompt = String(body.prompt || "").trim();
+    const isContinue = Boolean(body.continue);
+    const prompt = isContinue ? CONTINUE_CHECKPOINT_PROMPT : String(body.prompt || "").trim();
     if (!prompt) {
       return Response.json({ error: "prompt is required" }, { status: 400 });
     }
+    const initialStepsDone = Math.max(0, Math.floor(Number(body.steps_done) || 0));
 
     const cfg = this.loadConfig();
     if (!cfg.api_key) {
@@ -1764,7 +1807,7 @@ export class ErebusAgent extends DurableObject<Env> {
     }
 
     this.turnBusy = true;
-    this.setRunState("WAKING_DO", "hydrating wasm");
+    this.setRunState("WAKING_DO", isContinue ? "continuing turn" : "hydrating wasm");
     const encoder = new TextEncoder();
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const writer = writable.getWriter();
@@ -1776,75 +1819,143 @@ export class ErebusAgent extends DurableObject<Env> {
     };
 
     const toolStartTimes = new Map<string, number>();
+    let subrequestsUsed = 0;
+    const countSubrequest = (n = 1) => {
+      subrequestsUsed += n;
+    };
 
     const runPromise = (async () => {
-      const { session, mcpClients, mcpRouters, mcpStatus } = await this.openHydratedSession();
+      const { session, mcpClients, mcpRouters, mcpStatus } = await this.openHydratedSession(countSubrequest);
       try {
         await emit("meta", {
           agent_id: this.getAgentId(),
           provider: cfg.provider,
           model: cfg.model,
           mcp: mcpStatus,
+          continued: isContinue,
         });
         this.setRunState("THINKING", cfg.model);
 
-        const done = await session.runTurn(prompt, {
-          maxSteps: cfg.max_steps,
-          parallelTools: true,
-          transport: (req, onChunk) => fetchSseTransport(req, onChunk, { retries: 2, signal: request.signal }),
-          signal: request.signal,
-          keepPartialTextOnAbort: true,
-          onEvent: (ev) => {
-            if (ev.type === "text_delta" || ev.type === "thinking_delta" || ev.type === "usage") {
-              void emit(ev.type, ev);
-            }
-          },
-          onAction: (act) => {
-            if (act.action === "tool_calls") {
-              this.setRunState("TOOL_CALL", act.calls.map((c) => c.name).join(", "));
-              for (const c of act.calls) {
-                toolStartTimes.set(c.id, Date.now());
-                void emit("tool_start", {
-                  id: c.id,
-                  name: c.name,
-                  arguments: c.arguments,
-                  is_mcp: mcpRouters.some((r) => r.isMcpTool(c.name)),
-                });
-              }
-            } else if (act.action === "http_request") {
-              this.setRunState("THINKING", cfg.model);
-            }
-          },
-          executeTool: async (call) => {
-            for (const r of mcpRouters) {
-              if (r.isMcpTool(call.name)) return r.executeTool(call);
-            }
-            return this.executeBuiltinTool(call);
-          },
-          onToolResult: (call, result, meta) => {
-            const started = toolStartTimes.get(call.id);
-            const durationMs = started ? Math.max(1, Date.now() - started) : 0;
-            toolStartTimes.delete(call.id);
-            void emit("tool_end", {
-              id: call.id,
-              name: call.name,
-              output: result.output.slice(0, 2000),
-              is_error: Boolean(result.is_error),
-              indexed: meta.indexed,
-              bytes_saved: meta.bytes_saved,
-              duration_ms: durationMs,
-            });
-          },
-        });
+        session.pushUser(prompt);
 
-        this.saveSnapshot(session);
-        const stats = done.action === "done" ? done.stats : session.stats();
-        this.logActivity("chat", `Web chat turn (${cfg.model})`, done.action === "done" ? done.text.slice(0, 240) : "");
-        await emit("done", {
-          text: done.action === "done" ? done.text : "",
-          thinking: done.action === "done" ? done.thinking : "",
-          stats,
-        });
+        let stepsDone = initialStepsDone;
+        const maxSteps = cfg.max_steps;
+        let finished = false;
+        let finalText = "";
+        let finalThinking = "";
+
+        while (stepsDone < maxSteps) {
+          if (request.signal.aborted) {
+            session.abort({ keepPartialText: true });
+            throw new DOMException("Aborted", "AbortError");
+          }
+
+          const action = session.step();
+          stepsDone += 1;
+
+          if (action.action === "http_request") {
+            // Checkpoint cleanly before exceeding Cloudflare Workers' 50-subrequest Free plan limit.
+            if (subrequestsUsed >= SUBREQUEST_SOFT_BUDGET) {
+              this.saveSnapshot(session);
+              this.logActivity("chat", `Edge subrequest checkpoint (${subrequestsUsed} subrequests, step ${stepsDone})`);
+              await emit("continue", {
+                subrequests: subrequestsUsed,
+                steps_done: stepsDone,
+              });
+              finished = true;
+              break;
+            }
+
+            this.setRunState("THINKING", cfg.model);
+            countSubrequest(1);
+            await fetchSseTransport(
+              action,
+              (chunk) => {
+                const events = session.feedSse(chunk);
+                for (const ev of events) {
+                  if (ev.type === "text_delta" || ev.type === "thinking_delta" || ev.type === "usage") {
+                    void emit(ev.type, ev);
+                  }
+                }
+              },
+              {
+                retries: 2,
+                signal: request.signal,
+                onRetry: () => countSubrequest(1),
+              },
+            );
+            session.finishStream();
+          } else if (action.action === "tool_calls") {
+            this.setRunState("TOOL_CALL", action.calls.map((c) => c.name).join(", "));
+            for (const c of action.calls) {
+              toolStartTimes.set(c.id, Date.now());
+              await emit("tool_start", {
+                id: c.id,
+                name: c.name,
+                arguments: c.arguments,
+                is_mcp: mcpRouters.some((r) => r.isMcpTool(c.name)),
+              });
+            }
+
+            const results = await Promise.all(
+              action.calls.map(async (call) => {
+                try {
+                  for (const r of mcpRouters) {
+                    if (r.isMcpTool(call.name)) return await r.executeTool(call);
+                  }
+                  if (call.name === "web_fetch") countSubrequest(2);
+                  return await this.executeBuiltinTool(call);
+                } catch (toolErr) {
+                  const emsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+                  return { output: `Tool error: ${emsg}`, is_error: true };
+                }
+              }),
+            );
+
+            for (let idx = 0; idx < action.calls.length; idx++) {
+              const call = action.calls[idx];
+              const result = results[idx];
+              const meta = session.submitToolResult({
+                tool_call_id: call.id,
+                tool_name: call.name,
+                output: result.output ?? "",
+                is_error: Boolean(result.is_error),
+                hint: result.hint ?? "",
+              });
+              const started = toolStartTimes.get(call.id);
+              const durationMs = started ? Math.max(1, Date.now() - started) : 0;
+              toolStartTimes.delete(call.id);
+              await emit("tool_end", {
+                id: call.id,
+                name: call.name,
+                output: (result.output ?? "").slice(0, 2000),
+                is_error: Boolean(result.is_error),
+                indexed: meta.indexed,
+                bytes_saved: meta.bytes_saved,
+                duration_ms: durationMs,
+              });
+            }
+          } else if (action.action === "done" || action.action === "idle") {
+            finalText = action.action === "done" ? action.text : "";
+            finalThinking = action.action === "done" ? action.thinking : "";
+            this.saveSnapshot(session);
+            const stats = action.action === "done" ? action.stats : session.stats();
+            this.logActivity("chat", `Web chat turn (${cfg.model})`, finalText.slice(0, 240));
+            await emit("done", {
+              text: finalText,
+              thinking: finalThinking,
+              stats,
+            });
+            finished = true;
+            break;
+          } else {
+            throw new Error(`Unexpected WASM action: ${JSON.stringify(action)}`);
+          }
+        }
+
+        if (!finished) {
+          throw new Error(`Exceeded max_steps (${maxSteps}). Raise Max Steps in /admin → Models & Keys if needed.`);
+        }
       } catch (err) {
         try {
           if (session.stats().phase !== "idle") {
