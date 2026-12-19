@@ -2170,7 +2170,7 @@ export class ErebusAgent extends DurableObject<Env> {
     const rt = await getWasmRuntime();
     const server = new ZpiMcpServer(rt, {
       name: "erebus",
-      version: "0.1.0",
+      version: "0.1.1",
       instructions: "Erebus edge personal agent MCP interface (memories, schedules, and ask).",
       tools: INBOUND_MCP_TOOLS,
       corsOrigins: ["*"],
