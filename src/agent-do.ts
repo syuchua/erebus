@@ -430,6 +430,7 @@ export class ErebusAgent extends DurableObject<Env> {
       system_prompt: DEFAULT_SYSTEM_PROMPT,
       thinking_level: "off",
       context_mode: "auto",
+      max_steps: 64,
       telegram_chat_id: this.env.TELEGRAM_ALLOWED_CHAT_ID || "",
     };
     if (!raw) return defaults;
@@ -437,6 +438,8 @@ export class ErebusAgent extends DurableObject<Env> {
       const parsed = JSON.parse(raw) as Partial<AgentConfig>;
       const provider = parsed.provider || defaults.provider;
       const preset = parsed.soul_preset || defaults.soul_preset;
+      const rawSteps = Number(parsed.max_steps);
+      const maxSteps = Number.isFinite(rawSteps) && rawSteps >= 8 ? Math.min(200, Math.floor(rawSteps)) : defaults.max_steps;
       return {
         provider,
         endpoint: parsed.endpoint || defaults.endpoint || defaultEndpointFor(provider),
@@ -446,6 +449,7 @@ export class ErebusAgent extends DurableObject<Env> {
         system_prompt: parsed.system_prompt || defaults.system_prompt,
         thinking_level: parsed.thinking_level || defaults.thinking_level,
         context_mode: parsed.context_mode || defaults.context_mode,
+        max_steps: maxSteps,
         telegram_chat_id: parsed.telegram_chat_id ?? defaults.telegram_chat_id,
       };
     } catch {
@@ -525,6 +529,9 @@ export class ErebusAgent extends DurableObject<Env> {
     if (snap) {
       try {
         session.importState(snap);
+        if (session.stats().phase !== "idle") {
+          session.abort({ keepPartialText: true });
+        }
         session.updateConfig({
           provider: cfg.provider,
           endpoint: cfg.endpoint,
@@ -1327,6 +1334,10 @@ export class ErebusAgent extends DurableObject<Env> {
       system_prompt: nextPrompt,
       thinking_level: patch.thinking_level ?? cur.thinking_level,
       context_mode: patch.context_mode ?? cur.context_mode,
+      max_steps:
+        patch.max_steps !== undefined && Number.isFinite(Number(patch.max_steps))
+          ? Math.min(200, Math.max(8, Math.floor(Number(patch.max_steps))))
+          : cur.max_steps,
       telegram_chat_id: patch.telegram_chat_id !== undefined ? patch.telegram_chat_id.trim() : cur.telegram_chat_id,
     };
     this.setKv("config", JSON.stringify(next));
@@ -1639,7 +1650,7 @@ export class ErebusAgent extends DurableObject<Env> {
     try {
       this.setRunState("THINKING", cfg.model);
       const done = await session.runTurn(prompt, {
-        maxSteps: 12,
+        maxSteps: cfg.max_steps,
         parallelTools: true,
         transport: (req, onChunk) => fetchSseTransport(req, onChunk, { retries: 2 }),
         onAction: (act) => {
@@ -1778,7 +1789,7 @@ export class ErebusAgent extends DurableObject<Env> {
         this.setRunState("THINKING", cfg.model);
 
         const done = await session.runTurn(prompt, {
-          maxSteps: 12,
+          maxSteps: cfg.max_steps,
           parallelTools: true,
           transport: (req, onChunk) => fetchSseTransport(req, onChunk, { retries: 2, signal: request.signal }),
           signal: request.signal,
@@ -1836,6 +1847,9 @@ export class ErebusAgent extends DurableObject<Env> {
         });
       } catch (err) {
         try {
+          if (session.stats().phase !== "idle") {
+            session.abort({ keepPartialText: true });
+          }
           this.saveSnapshot(session);
         } catch {}
         const msg = err instanceof Error ? err.message : String(err);

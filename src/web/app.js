@@ -390,6 +390,7 @@ async function refreshStatus() {
       $("cfgKeyHint").textContent = st.config.has_api_key ? `(saved: ${st.config.api_key_hint})` : "(not set)";
       $("cfgThinking").value = st.config.thinking_level || "off";
       $("cfgContext").value = st.config.context_mode || "auto";
+      $("cfgMaxSteps").value = String(st.config.max_steps || 64);
       $("cfgTgChat").value = st.config.telegram_chat_id || "";
     }
 
@@ -1534,6 +1535,7 @@ function wireEvents() {
       model: $("cfgModel").value.trim(),
       thinking_level: $("cfgThinking").value,
       context_mode: $("cfgContext").value,
+      max_steps: Number($("cfgMaxSteps").value) || 64,
       telegram_chat_id: $("cfgTgChat").value.trim(),
     };
     const keyVal = $("cfgApiKey").value.trim();
