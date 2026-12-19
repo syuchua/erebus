@@ -82,6 +82,7 @@ export function renderOAuthErrorPage(title: string, message: string, status = 40
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>EREBUS // OAUTH ERROR</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -140,6 +141,7 @@ export function renderOAuthAuthorizePage(params: {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>EREBUS // AUTHORIZE MCP LINK</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <meta name="robots" content="noindex,nofollow" />
   <style>
     :root { color-scheme: dark; }

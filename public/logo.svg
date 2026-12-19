@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <radialGradient id="bgGlow" cx="55%" cy="40%" r="34%">
+      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#e11d48" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#09090b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arcGrad" x1="180" y1="92" x2="366" y2="294" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9f1239"/>
+      <stop offset="42%" stop-color="#f43f5e"/>
+      <stop offset="68%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#881337"/>
+    </linearGradient>
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <mask id="eclipseCut">
+      <rect width="512" height="512" fill="#ffffff"/>
+      <circle cx="249" cy="218" r="102" fill="#000000"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" fill="#09090b"/>
+  <circle cx="276" cy="196" r="168" fill="url(#bgGlow)"/>
+  <circle cx="258" cy="209" r="104.5" fill="url(#arcGrad)" mask="url(#eclipseCut)" filter="url(#softGlow)"/>
+  <circle cx="249" cy="218" r="102" fill="#000000"/>
+  <text x="256" y="404" text-anchor="middle" fill="#f4f4f5" font-family="'Inter','SF Pro Display','Segoe UI',-apple-system,sans-serif" font-size="44" font-weight="300" letter-spacing="18">EREBUS</text>
+</svg>

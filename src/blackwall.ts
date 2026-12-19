@@ -6,6 +6,7 @@ export function renderBlackwallGate(opts: { colo: string; preview?: boolean }): 
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ACCESS DENIED</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <meta name="robots" content="noindex,nofollow" />
   <style>
     :root { color-scheme: dark; }
