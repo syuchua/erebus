@@ -7,6 +7,10 @@ export function renderBlackwallGate(opts: { colo: string; preview?: boolean }): 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ACCESS DENIED</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#09090b" />
   <meta name="robots" content="noindex,nofollow" />
   <style>
     :root { color-scheme: dark; }
