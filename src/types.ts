@@ -178,3 +178,24 @@ export type AgentStatus = {
   next_alarm_at: number | null;
   stats: SessionStatsSummary | null;
 };
+
+export type OAuthClientPublic = {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string[];
+  has_secret: boolean;
+  token_endpoint_auth_method: string;
+  created_at: number;
+};
+
+export type OAuthTokenPublic = {
+  token_id: string;
+  client_id: string;
+  client_name: string;
+  scope: string;
+  agent_id: string;
+  access_expires_at: number;
+  refresh_expires_at: number;
+  created_at: number;
+  last_used_at: number | null;
+};

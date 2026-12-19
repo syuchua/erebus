@@ -371,9 +371,35 @@
           <div class="subcard">
             <div class="subcard-head">
               <h2>Inbound Erebus MCP Endpoint</h2>
-              <span class="mono-dim">Connect local zpi / IDE to this DO</span>
+              <span class="mono-dim">OAuth 2.1 (PKCE + DCR) &amp; Bearer supported</span>
             </div>
+            <p class="pane-sub">
+              For <strong>Gemini Web</strong>, <strong>Claude Web</strong>, or <strong>ChatGPT</strong> Connected Apps, enter your remote MCP URL directly (<code id="inboundMcpUrl"></code>) and choose OAuth — Erebus handles Dynamic Client Registration automatically.
+            </p>
             <pre class="code-snippet"><code id="inboundMcpSnippet"></code></pre>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Authorized OAuth 2.1 Apps &amp; Tokens</h2>
+              <button type="button" class="btn-subtle" id="refreshOAuthBtn">Refresh</button>
+            </div>
+            <div class="item-list" id="oauthTokenList"></div>
+            <div class="subcard-head" style="margin-top: 6px;">
+              <h2>Registered OAuth Clients (DCR / Manual)</h2>
+              <span class="mono-dim">Delete revokes all tokens</span>
+            </div>
+            <form class="compact-form" id="oauthClientForm">
+              <div class="row-2">
+                <input id="oauthClientName" type="text" placeholder="Manual client name (e.g. Gemini Custom App)" required />
+                <input id="oauthRedirectUri" type="url" placeholder="Callback redirect_uri (https://…)" required />
+              </div>
+              <div class="form-row-end">
+                <span class="muted-note" id="oauthCreatedSecret"></span>
+                <button type="submit" class="btn-subtle primary">+ Create Manual Client ID/Secret</button>
+              </div>
+            </form>
+            <div class="item-list" id="oauthClientList"></div>
           </div>
         </div>
       </section>

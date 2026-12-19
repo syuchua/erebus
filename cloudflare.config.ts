@@ -22,7 +22,18 @@ export default defineConfig({
     assets: {
       htmlHandling: "auto-trailing-slash",
       notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/", "/admin", "/admin/*", "/auth/*", "/api/*", "/mcp", "/telegram/*", "/health"],
+      runWorkerFirst: [
+        "/",
+        "/admin",
+        "/admin/*",
+        "/.well-known/*",
+        "/oauth/*",
+        "/auth/*",
+        "/api/*",
+        "/mcp",
+        "/telegram/*",
+        "/health",
+      ],
     },
     exports: {
       ErebusAgent: exports.durableObject({

@@ -1,5 +1,10 @@
 import { ErebusAgent } from "./agent-do.ts";
 import { renderBlackwallGate } from "./blackwall.ts";
+import {
+  parseBasicAuth,
+  renderOAuthAuthorizePage,
+  renderOAuthErrorPage,
+} from "./oauth.ts";
 import { sanitizeAgentSlug } from "./slash-defs.ts";
 import { sendTelegramChatAction, sendTelegramMessage } from "./telegram.ts";
 import type { AgentConfig, Env } from "./types.ts";
@@ -80,6 +85,22 @@ function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string,
       ...(extraHeaders || {}),
     },
   });
+}
+
+function getPrimaryStub(env: Env): DurableObjectStub<ErebusAgent> {
+  const id = sanitizeAgentSlug(env.EREBUS_AGENT_ID, "primary");
+  return env.EREBUS_AGENT.getByName(id);
+}
+
+const OAUTH_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+};
+
+function oauthCorsPreflight(): Response {
+  return new Response(null, { status: 204, headers: OAUTH_CORS_HEADERS });
 }
 
 function makeSessionCookie(request: Request, value: string, maxAgeSec: number): string {
@@ -222,12 +243,316 @@ export default {
       return handleTelegramWebhook(request, env, ctx);
     }
 
-    // Inbound Streamable HTTP MCP endpoint (`/mcp`)
-    if (pathname === "/mcp") {
-      if (request.method !== "OPTIONS" && !isAuthorized(request, env)) {
-        return jsonResponse({ error: "Unauthorized: Bearer EREBUS_TOKEN required" }, 401);
+    // -----------------------------------------------------------------------
+    // MCP OAuth 2.1 + PKCE + Dynamic Client Registration (RFC 9728/8414/7591)
+    // Enables Gemini Web, Claude Web, ChatGPT Connectors, Cursor, etc.
+    // -----------------------------------------------------------------------
+
+    if (
+      pathname === "/.well-known/oauth-protected-resource" ||
+      pathname === "/.well-known/oauth-protected-resource/mcp"
+    ) {
+      if (request.method === "OPTIONS") return oauthCorsPreflight();
+      if (request.method === "GET") {
+        return jsonResponse(
+          {
+            resource: `${url.origin}/mcp`,
+            authorization_servers: [url.origin],
+            bearer_methods_supported: ["header"],
+            scopes_supported: ["mcp"],
+          },
+          200,
+          OAUTH_CORS_HEADERS,
+        );
       }
+    }
+
+    if (
+      pathname === "/.well-known/oauth-authorization-server" ||
+      pathname === "/.well-known/openid-configuration"
+    ) {
+      if (request.method === "OPTIONS") return oauthCorsPreflight();
+      if (request.method === "GET") {
+        return jsonResponse(
+          {
+            issuer: url.origin,
+            authorization_endpoint: `${url.origin}/oauth/authorize`,
+            token_endpoint: `${url.origin}/oauth/token`,
+            registration_endpoint: `${url.origin}/oauth/register`,
+            response_types_supported: ["code"],
+            response_modes_supported: ["query"],
+            grant_types_supported: ["authorization_code", "refresh_token"],
+            token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
+            code_challenge_methods_supported: ["S256"],
+            scopes_supported: ["mcp"],
+          },
+          200,
+          OAUTH_CORS_HEADERS,
+        );
+      }
+    }
+
+    if (pathname === "/oauth/register") {
+      if (request.method === "OPTIONS") return oauthCorsPreflight();
+      if (request.method === "POST") {
+        try {
+          const body = (await request.json()) as {
+            client_name?: string;
+            redirect_uris?: string[];
+            token_endpoint_auth_method?: string;
+          };
+          const primary = getPrimaryStub(env);
+          const created = await primary.registerOAuthClient({
+            client_name: body.client_name,
+            redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+            token_endpoint_auth_method: body.token_endpoint_auth_method,
+          });
+          return jsonResponse(created, 201, OAUTH_CORS_HEADERS);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return jsonResponse({ error: "invalid_client_metadata", error_description: msg }, 400, OAUTH_CORS_HEADERS);
+        }
+      }
+    }
+
+    if (pathname === "/oauth/authorize" && request.method === "GET") {
+      const responseType = url.searchParams.get("response_type") || "";
+      const clientId = (url.searchParams.get("client_id") || "").trim();
+      const redirectUri = (url.searchParams.get("redirect_uri") || "").trim();
+      const scope = (url.searchParams.get("scope") || "mcp").trim();
+      const state = url.searchParams.get("state") || "";
+      const codeChallenge = (url.searchParams.get("code_challenge") || "").trim();
+      const codeChallengeMethod = (url.searchParams.get("code_challenge_method") || "S256").trim();
+      const resource = (url.searchParams.get("resource") || "").trim();
       const agentId = resolveAgentId(request, env);
+
+      if (responseType !== "code") {
+        return renderOAuthErrorPage("UNSUPPORTED RESPONSE TYPE", "Only response_type=code is supported.");
+      }
+      if (!clientId || !redirectUri) {
+        return renderOAuthErrorPage("INVALID OAUTH REQUEST", "client_id and redirect_uri are required.");
+      }
+      const primary = getPrimaryStub(env);
+      const client = await primary.getOAuthClient(clientId);
+      if (!client) {
+        return renderOAuthErrorPage("UNKNOWN CLIENT", `OAuth client "${clientId}" is not registered.`);
+      }
+      if (!client.redirect_uris.includes(redirectUri)) {
+        return renderOAuthErrorPage("REDIRECT URI MISMATCH", "The requested redirect_uri is not registered for this client.");
+      }
+      if (codeChallenge && codeChallengeMethod !== "S256") {
+        return renderOAuthErrorPage("UNSUPPORTED PKCE METHOD", "Only PKCE code_challenge_method=S256 is supported.");
+      }
+
+      return renderOAuthAuthorizePage({
+        colo: edge.colo,
+        clientId: client.client_id,
+        clientName: client.client_name,
+        redirectUri,
+        scope,
+        state,
+        codeChallenge,
+        codeChallengeMethod,
+        resource,
+        agentId,
+        alreadyAuthenticated: isAuthorized(request, env),
+        authRequired: Boolean(env.EREBUS_TOKEN?.trim()),
+      });
+    }
+
+    if (pathname === "/oauth/authorize" && request.method === "POST") {
+      const form = await request.formData();
+      const clientId = String(form.get("client_id") || "").trim();
+      const redirectUri = String(form.get("redirect_uri") || "").trim();
+      const scope = String(form.get("scope") || "mcp").trim();
+      const state = String(form.get("state") || "");
+      const codeChallenge = String(form.get("code_challenge") || "").trim();
+      const codeChallengeMethod = String(form.get("code_challenge_method") || "S256").trim();
+      const resource = String(form.get("resource") || "").trim();
+      const agentId = sanitizeAgentSlug(String(form.get("agent_id") || ""), sanitizeAgentSlug(env.EREBUS_AGENT_ID, "primary"));
+      const decision = String(form.get("decision") || "deny");
+      const operatorToken = String(form.get("operator_token") || "").trim();
+
+      const primary = getPrimaryStub(env);
+      const client = await primary.getOAuthClient(clientId);
+      if (!client || !client.redirect_uris.includes(redirectUri)) {
+        return renderOAuthErrorPage("INVALID AUTHORIZATION SUBMISSION", "Client or redirect_uri is invalid.");
+      }
+
+      const callbackUrl = new URL(redirectUri);
+      if (decision !== "approve") {
+        callbackUrl.searchParams.set("error", "access_denied");
+        if (state) callbackUrl.searchParams.set("state", state);
+        return Response.redirect(callbackUrl.toString(), 302);
+      }
+
+      const expected = env.EREBUS_TOKEN?.trim();
+      let setCookieHeader = "";
+      if (expected) {
+        const originHeader = request.headers.get("origin") || "";
+        const sameOrigin = !originHeader || originHeader === url.origin;
+        const cookieOk = sameOrigin && isAuthorized(request, env);
+        const keyOk = Boolean(operatorToken) && constantTimeEql(operatorToken, expected);
+        if (!cookieOk && !keyOk) {
+          return renderOAuthAuthorizePage({
+            colo: edge.colo,
+            clientId: client.client_id,
+            clientName: client.client_name,
+            redirectUri,
+            scope,
+            state,
+            codeChallenge,
+            codeChallengeMethod,
+            resource,
+            agentId,
+            alreadyAuthenticated: false,
+            authRequired: true,
+            errorMsg: "[BLACKWALL] SIGNATURE REJECTED — invalid EREBUS_TOKEN",
+          });
+        }
+        if (keyOk) {
+          setCookieHeader = makeSessionCookie(request, operatorToken, 60 * 60 * 24 * 30);
+        }
+      }
+
+      const { code } = await primary.createOAuthCode({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: codeChallenge,
+        code_challenge_method: codeChallengeMethod,
+        scope,
+        resource,
+        agent_id: agentId,
+      });
+
+      callbackUrl.searchParams.set("code", code);
+      if (state) callbackUrl.searchParams.set("state", state);
+      const headers = new Headers({
+        Location: callbackUrl.toString(),
+        "Cache-Control": "no-store",
+      });
+      if (setCookieHeader) headers.set("Set-Cookie", setCookieHeader);
+      return new Response(null, { status: 302, headers });
+    }
+
+    if (pathname === "/oauth/token") {
+      if (request.method === "OPTIONS") return oauthCorsPreflight();
+      if (request.method === "POST") {
+        const ct = (request.headers.get("content-type") || "").toLowerCase();
+        let params: Record<string, string> = {};
+        try {
+          if (ct.includes("application/json")) {
+            const j = (await request.json()) as Record<string, unknown>;
+            for (const [k, v] of Object.entries(j || {})) params[k] = String(v ?? "");
+          } else {
+            const txt = await request.text();
+            const usp = new URLSearchParams(txt);
+            usp.forEach((v, k) => {
+              params[k] = v;
+            });
+          }
+        } catch {
+          return jsonResponse({ error: "invalid_request", error_description: "Malformed token request body" }, 400, OAUTH_CORS_HEADERS);
+        }
+
+        const basic = parseBasicAuth(request.headers.get("authorization"));
+        const clientId = (params.client_id || basic?.clientId || "").trim();
+        const clientSecret = (params.client_secret || basic?.clientSecret || "").trim();
+        const grantType = (params.grant_type || "").trim();
+        const primary = getPrimaryStub(env);
+
+        if (grantType === "authorization_code") {
+          const result = await primary.exchangeOAuthCode({
+            code: (params.code || "").trim(),
+            client_id: clientId,
+            client_secret: clientSecret || undefined,
+            redirect_uri: (params.redirect_uri || "").trim(),
+            code_verifier: (params.code_verifier || "").trim() || undefined,
+          });
+          if (!result.ok) {
+            return jsonResponse(
+              { error: result.error || "invalid_grant", error_description: result.error_description || "" },
+              result.error === "invalid_client" ? 401 : 400,
+              OAUTH_CORS_HEADERS,
+            );
+          }
+          return jsonResponse(
+            {
+              access_token: result.access_token,
+              token_type: result.token_type,
+              expires_in: result.expires_in,
+              refresh_token: result.refresh_token,
+              scope: result.scope,
+            },
+            200,
+            OAUTH_CORS_HEADERS,
+          );
+        }
+
+        if (grantType === "refresh_token") {
+          const result = await primary.refreshOAuthToken({
+            refresh_token: (params.refresh_token || "").trim(),
+            client_id: clientId || undefined,
+            client_secret: clientSecret || undefined,
+          });
+          if (!result.ok) {
+            return jsonResponse(
+              { error: result.error || "invalid_grant", error_description: result.error_description || "" },
+              result.error === "invalid_client" ? 401 : 400,
+              OAUTH_CORS_HEADERS,
+            );
+          }
+          return jsonResponse(
+            {
+              access_token: result.access_token,
+              token_type: result.token_type,
+              expires_in: result.expires_in,
+              refresh_token: result.refresh_token,
+              scope: result.scope,
+            },
+            200,
+            OAUTH_CORS_HEADERS,
+          );
+        }
+
+        return jsonResponse(
+          { error: "unsupported_grant_type", error_description: "Supported grant_types: authorization_code, refresh_token" },
+          400,
+          OAUTH_CORS_HEADERS,
+        );
+      }
+    }
+
+    // Inbound Streamable HTTP MCP endpoint (`/mcp`)
+    // Accepts: (1) direct Bearer EREBUS_TOKEN, (2) Blackwall cookie, OR (3) OAuth 2.1 access_token (`erbo_...`)
+    if (pathname === "/mcp") {
+      let agentId = resolveAgentId(request, env);
+      if (request.method !== "OPTIONS") {
+        let allowed = isAuthorized(request, env);
+        if (!allowed) {
+          const authHeader = request.headers.get("authorization") || "";
+          if (authHeader.startsWith("Bearer erbo_")) {
+            const tok = authHeader.slice(7).trim();
+            const verified = await getPrimaryStub(env).verifyOAuthAccessToken(tok);
+            if (verified.valid) {
+              allowed = true;
+              if (!url.searchParams.get("agent") && !request.headers.get("x-erebus-agent")) {
+                agentId = verified.agent_id;
+              }
+            }
+          }
+        }
+        if (!allowed) {
+          return jsonResponse(
+            { error: "Unauthorized: OAuth 2.1 Bearer token or EREBUS_TOKEN required" },
+            401,
+            {
+              ...OAUTH_CORS_HEADERS,
+              "WWW-Authenticate": `Bearer realm="erebus", resource_metadata="${url.origin}/.well-known/oauth-protected-resource"`,
+            },
+          );
+        }
+      }
       const stub = getAgentStub(env, agentId);
       const forwardUrl = new URL(request.url);
       forwardUrl.pathname = "/internal/mcp";
@@ -404,6 +729,36 @@ export default {
         if (pathname.startsWith("/api/mcp-servers/") && request.method === "DELETE") {
           const name = decodeURIComponent(pathname.slice("/api/mcp-servers/".length));
           return jsonResponse({ ok: await stub.deleteMcpServer(name) });
+        }
+
+        // Inbound OAuth 2.1 Clients & Active Tokens (always managed on primary DO)
+        if (pathname === "/api/oauth/clients" && request.method === "GET") {
+          const primary = getPrimaryStub(env);
+          const [clients, tokens] = await Promise.all([primary.listOAuthClients(), primary.listOAuthTokens()]);
+          return jsonResponse({ clients, tokens });
+        }
+        if (pathname === "/api/oauth/clients" && request.method === "POST") {
+          const body = (await request.json()) as {
+            client_name?: string;
+            redirect_uris?: string[];
+            token_endpoint_auth_method?: string;
+          };
+          const primary = getPrimaryStub(env);
+          return jsonResponse(
+            await primary.registerOAuthClient({
+              client_name: body.client_name,
+              redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+              token_endpoint_auth_method: body.token_endpoint_auth_method || "client_secret_post",
+            }),
+          );
+        }
+        if (pathname.startsWith("/api/oauth/clients/") && request.method === "DELETE") {
+          const id = decodeURIComponent(pathname.slice("/api/oauth/clients/".length));
+          return jsonResponse({ ok: await getPrimaryStub(env).deleteOAuthClient(id) });
+        }
+        if (pathname.startsWith("/api/oauth/tokens/") && request.method === "DELETE") {
+          const id = decodeURIComponent(pathname.slice("/api/oauth/tokens/".length));
+          return jsonResponse({ ok: await getPrimaryStub(env).revokeOAuthToken(id) });
         }
 
         // Activity log

@@ -13,6 +13,13 @@ import { safeEdgeWebFetch } from "./web-fetch.ts";
 import { sendTelegramMessage } from "./telegram.ts";
 import { DEFAULT_SOUL_PRESET, DEFAULT_SYSTEM_PROMPT, SOUL_PRESETS, getSoulPreset } from "./soul.ts";
 import { BUILTIN_SLASH_COMMANDS, parseSlashInput, sanitizeAgentSlug } from "./slash-defs.ts";
+import {
+  constantTimeEqual,
+  isAllowedRedirectUri,
+  randomToken,
+  sha256Hex,
+  verifyPkceS256,
+} from "./oauth.ts";
 import type {
   ActivityRow,
   AgentConfig,
@@ -22,6 +29,8 @@ import type {
   Env,
   McpServerRow,
   MemoryRow,
+  OAuthClientPublic,
+  OAuthTokenPublic,
   PublicAgentConfig,
   PublicMcpServer,
   ScheduleRow,
@@ -274,6 +283,38 @@ export class ErebusAgent extends DurableObject<Env> {
           description TEXT NOT NULL DEFAULT '',
           template TEXT NOT NULL,
           created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS oauth_clients (
+          client_id TEXT PRIMARY KEY,
+          client_secret_hash TEXT NOT NULL DEFAULT '',
+          client_name TEXT NOT NULL,
+          redirect_uris TEXT NOT NULL,
+          token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS oauth_codes (
+          code_hash TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL,
+          code_challenge TEXT NOT NULL,
+          code_challenge_method TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          resource TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS oauth_tokens (
+          token_id TEXT PRIMARY KEY,
+          access_hash TEXT UNIQUE NOT NULL,
+          refresh_hash TEXT UNIQUE NOT NULL,
+          client_id TEXT NOT NULL,
+          client_name TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          access_expires_at INTEGER NOT NULL,
+          refresh_expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER
         );
       `);
     });
@@ -1691,6 +1732,385 @@ export class ErebusAgent extends DurableObject<Env> {
         Math.min(Math.max(limit, 1), 200),
       )
       .toArray();
+  }
+
+  // -------------------------------------------------------------------------
+  // Single-User OAuth 2.1 + PKCE + DCR (for Gemini / Claude / ChatGPT / MCP)
+  // -------------------------------------------------------------------------
+
+  async registerOAuthClient(input: {
+    client_name?: string;
+    redirect_uris: string[];
+    token_endpoint_auth_method?: string;
+  }): Promise<{
+    client_id: string;
+    client_secret?: string;
+    client_name: string;
+    redirect_uris: string[];
+    token_endpoint_auth_method: string;
+    client_id_issued_at: number;
+    client_secret_expires_at?: number;
+  }> {
+    const uris = (input.redirect_uris || []).map((u) => String(u || "").trim()).filter(Boolean);
+    if (uris.length === 0 || uris.length > 10) {
+      throw new Error("redirect_uris must contain 1 to 10 valid callback URLs");
+    }
+    for (const u of uris) {
+      if (!isAllowedRedirectUri(u)) {
+        throw new Error(`Invalid or disallowed redirect_uri: ${u}`);
+      }
+    }
+    const name = String(input.client_name || "").trim().slice(0, 80) || "MCP Client";
+    const reqAuth = String(input.token_endpoint_auth_method || "none").trim();
+    const authMethod =
+      reqAuth === "client_secret_post" || reqAuth === "client_secret_basic" ? reqAuth : "none";
+
+    const clientId = randomToken("erbc", 16);
+    const clientSecret = authMethod === "none" ? "" : randomToken("erbs", 24);
+    const secretHash = clientSecret ? await sha256Hex(clientSecret) : "";
+    const now = Date.now();
+
+    this.sql.exec(
+      "INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, redirect_uris, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      clientId,
+      secretHash,
+      name,
+      JSON.stringify(uris),
+      authMethod,
+      now,
+    );
+    // Keep DCR registrations bounded to latest 100 clients.
+    this.sql.exec(
+      "DELETE FROM oauth_clients WHERE client_id NOT IN (SELECT client_id FROM oauth_clients ORDER BY created_at DESC LIMIT 100)",
+    );
+    this.logActivity("oauth", `Registered OAuth client "${name}" (${clientId})`);
+
+    return {
+      client_id: clientId,
+      ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
+      client_name: name,
+      redirect_uris: uris,
+      token_endpoint_auth_method: authMethod,
+      client_id_issued_at: Math.floor(now / 1000),
+    };
+  }
+
+  getOAuthClient(clientId: string): OAuthClientPublic | null {
+    const row = this.sql
+      .exec<{
+        client_id: string;
+        client_secret_hash: string;
+        client_name: string;
+        redirect_uris: string;
+        token_endpoint_auth_method: string;
+        created_at: number;
+      }>(
+        "SELECT client_id, client_secret_hash, client_name, redirect_uris, token_endpoint_auth_method, created_at FROM oauth_clients WHERE client_id = ?",
+        clientId,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    let uris: string[] = [];
+    try {
+      uris = JSON.parse(row.redirect_uris) as string[];
+    } catch {}
+    return {
+      client_id: row.client_id,
+      client_name: row.client_name,
+      redirect_uris: uris,
+      has_secret: Boolean(row.client_secret_hash),
+      token_endpoint_auth_method: row.token_endpoint_auth_method,
+      created_at: row.created_at,
+    };
+  }
+
+  listOAuthClients(): OAuthClientPublic[] {
+    return this.sql
+      .exec<{
+        client_id: string;
+        client_secret_hash: string;
+        client_name: string;
+        redirect_uris: string;
+        token_endpoint_auth_method: string;
+        created_at: number;
+      }>(
+        "SELECT client_id, client_secret_hash, client_name, redirect_uris, token_endpoint_auth_method, created_at FROM oauth_clients ORDER BY created_at DESC LIMIT 50",
+      )
+      .toArray()
+      .map((r) => {
+        let uris: string[] = [];
+        try {
+          uris = JSON.parse(r.redirect_uris) as string[];
+        } catch {}
+        return {
+          client_id: r.client_id,
+          client_name: r.client_name,
+          redirect_uris: uris,
+          has_secret: Boolean(r.client_secret_hash),
+          token_endpoint_auth_method: r.token_endpoint_auth_method,
+          created_at: r.created_at,
+        };
+      });
+  }
+
+  deleteOAuthClient(clientId: string): boolean {
+    const existing = this.sql
+      .exec<{ client_id: string }>("SELECT client_id FROM oauth_clients WHERE client_id = ?", clientId)
+      .toArray();
+    if (existing.length === 0) return false;
+    this.sql.exec("DELETE FROM oauth_tokens WHERE client_id = ?", clientId);
+    this.sql.exec("DELETE FROM oauth_codes WHERE client_id = ?", clientId);
+    this.sql.exec("DELETE FROM oauth_clients WHERE client_id = ?", clientId);
+    this.logActivity("oauth", `Deleted OAuth client ${clientId} and revoked its tokens`);
+    return true;
+  }
+
+  async createOAuthCode(input: {
+    client_id: string;
+    redirect_uri: string;
+    code_challenge: string;
+    code_challenge_method: string;
+    scope: string;
+    resource: string;
+    agent_id: string;
+  }): Promise<{ code: string }> {
+    const client = this.getOAuthClient(input.client_id);
+    if (!client) throw new Error("Unknown client_id");
+    if (!client.redirect_uris.includes(input.redirect_uri)) {
+      throw new Error("redirect_uri does not match registered client");
+    }
+    const now = Date.now();
+    this.sql.exec("DELETE FROM oauth_codes WHERE expires_at < ?", now);
+    const code = randomToken("erba", 24);
+    const codeHash = await sha256Hex(code);
+    this.sql.exec(
+      "INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scope, resource, agent_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      codeHash,
+      input.client_id,
+      input.redirect_uri,
+      input.code_challenge || "",
+      input.code_challenge_method || "S256",
+      input.scope || "mcp",
+      input.resource || "",
+      sanitizeAgentSlug(input.agent_id, "primary"),
+      now + 60_000,
+    );
+    this.logActivity("oauth", `Approved OAuth code for "${client.client_name}" (DO:${input.agent_id})`);
+    return { code };
+  }
+
+  async exchangeOAuthCode(input: {
+    code: string;
+    client_id: string;
+    client_secret?: string;
+    redirect_uri: string;
+    code_verifier?: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    error_description?: string;
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+    refresh_token?: string;
+    scope?: string;
+  }> {
+    const codeHash = await sha256Hex(input.code);
+    const row = this.sql
+      .exec<{
+        code_hash: string;
+        client_id: string;
+        redirect_uri: string;
+        code_challenge: string;
+        code_challenge_method: string;
+        scope: string;
+        agent_id: string;
+        expires_at: number;
+      }>(
+        "SELECT code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, scope, agent_id, expires_at FROM oauth_codes WHERE code_hash = ?",
+        codeHash,
+      )
+      .toArray()[0];
+
+    // Single-use: consume immediately if present.
+    if (row) this.sql.exec("DELETE FROM oauth_codes WHERE code_hash = ?", codeHash);
+
+    if (!row || row.expires_at < Date.now()) {
+      return { ok: false, error: "invalid_grant", error_description: "Authorization code is invalid or expired" };
+    }
+    if (row.client_id !== input.client_id) {
+      return { ok: false, error: "invalid_grant", error_description: "client_id mismatch" };
+    }
+    if (input.redirect_uri && row.redirect_uri !== input.redirect_uri) {
+      return { ok: false, error: "invalid_grant", error_description: "redirect_uri mismatch" };
+    }
+
+    const clientRow = this.sql
+      .exec<{ client_secret_hash: string; client_name: string }>(
+        "SELECT client_secret_hash, client_name FROM oauth_clients WHERE client_id = ?",
+        row.client_id,
+      )
+      .toArray()[0];
+    if (!clientRow) {
+      return { ok: false, error: "invalid_client", error_description: "Unknown OAuth client" };
+    }
+
+    if (clientRow.client_secret_hash) {
+      const providedHash = input.client_secret ? await sha256Hex(input.client_secret) : "";
+      if (!providedHash || !constantTimeEqual(providedHash, clientRow.client_secret_hash)) {
+        return { ok: false, error: "invalid_client", error_description: "Invalid client_secret" };
+      }
+    }
+
+    // Verify PKCE S256 (required whenever code_challenge was supplied or public client).
+    if (row.code_challenge) {
+      const validPkce = await verifyPkceS256(input.code_verifier || "", row.code_challenge);
+      if (!validPkce) {
+        return { ok: false, error: "invalid_grant", error_description: "PKCE code_verifier verification failed" };
+      }
+    } else if (!clientRow.client_secret_hash) {
+      return { ok: false, error: "invalid_grant", error_description: "PKCE code_challenge is required for public clients" };
+    }
+
+    const now = Date.now();
+    const accessTtlSec = 3600; // 1 hour
+    const refreshTtlSec = 60 * 60 * 24 * 30; // 30 days
+    const tokenId = randomToken("tok", 12);
+    const accessToken = randomToken("erbo", 28);
+    const refreshToken = randomToken("erbr", 28);
+    const [accessHash, refreshHash] = await Promise.all([sha256Hex(accessToken), sha256Hex(refreshToken)]);
+
+    this.sql.exec(
+      "INSERT INTO oauth_tokens (token_id, access_hash, refresh_hash, client_id, client_name, scope, agent_id, access_expires_at, refresh_expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      tokenId,
+      accessHash,
+      refreshHash,
+      row.client_id,
+      clientRow.client_name,
+      row.scope || "mcp",
+      row.agent_id,
+      now + accessTtlSec * 1000,
+      now + refreshTtlSec * 1000,
+      now,
+      null,
+    );
+    this.logActivity("oauth", `Issued MCP OAuth token for "${clientRow.client_name}" (DO:${row.agent_id})`);
+
+    return {
+      ok: true,
+      access_token: accessToken,
+      token_type: "Bearer",
+      expires_in: accessTtlSec,
+      refresh_token: refreshToken,
+      scope: row.scope || "mcp",
+    };
+  }
+
+  async refreshOAuthToken(input: {
+    refresh_token: string;
+    client_id?: string;
+    client_secret?: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    error_description?: string;
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+    refresh_token?: string;
+    scope?: string;
+  }> {
+    const refreshHash = await sha256Hex(input.refresh_token);
+    const row = this.sql
+      .exec<{
+        token_id: string;
+        client_id: string;
+        client_name: string;
+        scope: string;
+        agent_id: string;
+        refresh_expires_at: number;
+      }>(
+        "SELECT token_id, client_id, client_name, scope, agent_id, refresh_expires_at FROM oauth_tokens WHERE refresh_hash = ?",
+        refreshHash,
+      )
+      .toArray()[0];
+
+    const now = Date.now();
+    if (!row || row.refresh_expires_at < now) {
+      return { ok: false, error: "invalid_grant", error_description: "Refresh token is invalid or expired" };
+    }
+    if (input.client_id && row.client_id !== input.client_id) {
+      return { ok: false, error: "invalid_grant", error_description: "client_id mismatch" };
+    }
+
+    const clientRow = this.sql
+      .exec<{ client_secret_hash: string }>("SELECT client_secret_hash FROM oauth_clients WHERE client_id = ?", row.client_id)
+      .toArray()[0];
+    if (clientRow?.client_secret_hash) {
+      const providedHash = input.client_secret ? await sha256Hex(input.client_secret) : "";
+      if (!providedHash || !constantTimeEqual(providedHash, clientRow.client_secret_hash)) {
+        return { ok: false, error: "invalid_client", error_description: "Invalid client_secret" };
+      }
+    }
+
+    const accessTtlSec = 3600;
+    const refreshTtlSec = 60 * 60 * 24 * 30;
+    const nextAccess = randomToken("erbo", 28);
+    const nextRefresh = randomToken("erbr", 28);
+    const [nextAccessHash, nextRefreshHash] = await Promise.all([sha256Hex(nextAccess), sha256Hex(nextRefresh)]);
+
+    this.sql.exec(
+      "UPDATE oauth_tokens SET access_hash = ?, refresh_hash = ?, access_expires_at = ?, refresh_expires_at = ?, last_used_at = ? WHERE token_id = ?",
+      nextAccessHash,
+      nextRefreshHash,
+      now + accessTtlSec * 1000,
+      now + refreshTtlSec * 1000,
+      now,
+      row.token_id,
+    );
+
+    return {
+      ok: true,
+      access_token: nextAccess,
+      token_type: "Bearer",
+      expires_in: accessTtlSec,
+      refresh_token: nextRefresh,
+      scope: row.scope || "mcp",
+    };
+  }
+
+  async verifyOAuthAccessToken(accessToken: string): Promise<{ valid: boolean; agent_id: string; client_name: string }> {
+    const hash = await sha256Hex(accessToken);
+    const row = this.sql
+      .exec<{ token_id: string; agent_id: string; client_name: string; access_expires_at: number }>(
+        "SELECT token_id, agent_id, client_name, access_expires_at FROM oauth_tokens WHERE access_hash = ?",
+        hash,
+      )
+      .toArray()[0];
+    const now = Date.now();
+    if (!row || row.access_expires_at < now) {
+      return { valid: false, agent_id: "primary", client_name: "" };
+    }
+    this.sql.exec("UPDATE oauth_tokens SET last_used_at = ? WHERE token_id = ?", now, row.token_id);
+    return { valid: true, agent_id: row.agent_id, client_name: row.client_name };
+  }
+
+  listOAuthTokens(): OAuthTokenPublic[] {
+    return this.sql
+      .exec<OAuthTokenPublic>(
+        "SELECT token_id, client_id, client_name, scope, agent_id, access_expires_at, refresh_expires_at, created_at, last_used_at FROM oauth_tokens ORDER BY created_at DESC LIMIT 50",
+      )
+      .toArray();
+  }
+
+  revokeOAuthToken(tokenId: string): boolean {
+    const existing = this.sql
+      .exec<{ token_id: string }>("SELECT token_id FROM oauth_tokens WHERE token_id = ?", tokenId)
+      .toArray();
+    if (existing.length === 0) return false;
+    this.sql.exec("DELETE FROM oauth_tokens WHERE token_id = ?", tokenId);
+    this.logActivity("oauth", `Revoked OAuth token ${tokenId}`);
+    return true;
   }
 
   // -------------------------------------------------------------------------

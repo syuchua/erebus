@@ -326,6 +326,7 @@ function selectAdminTab(tab) {
     void refreshActivity();
   } else if (activeAdminTab === "mcp") {
     void refreshMcp();
+    void refreshOAuth();
   }
 }
 
@@ -397,6 +398,7 @@ async function refreshStatus() {
     $("alarmNextMeta").textContent = st.next_alarm_at ? `Next: ${fmtTime(st.next_alarm_at)}` : "Next: none";
 
     const mcpUrl = `${location.origin}/mcp${activeAgentId !== "primary" ? `?agent=${encodeURIComponent(activeAgentId)}` : ""}`;
+    if ($("inboundMcpUrl")) $("inboundMcpUrl").textContent = `${location.origin}/mcp`;
     $("inboundMcpSnippet").textContent = JSON.stringify(
       {
         mcpServers: {
@@ -732,6 +734,83 @@ async function refreshMcp() {
 
     card.append(head, urlLine, statusLine);
     box.appendChild(card);
+  }
+}
+
+async function refreshOAuth() {
+  try {
+    const data = await apiJson("/api/oauth/clients");
+    const tokBox = $("oauthTokenList");
+    tokBox.textContent = "";
+    const tokens = data.tokens || [];
+    if (tokens.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-line";
+      empty.textContent = "No active OAuth tokens issued yet.";
+      tokBox.appendChild(empty);
+    } else {
+      for (const t of tokens) {
+        const card = document.createElement("div");
+        card.className = "item-card";
+        const head = document.createElement("div");
+        head.className = "item-head";
+        const title = document.createElement("span");
+        title.className = "item-title";
+        title.textContent = `${t.client_name} · DO:${t.agent_id}`;
+        const revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "btn-subtle danger";
+        revBtn.textContent = "Revoke";
+        revBtn.addEventListener("click", async () => {
+          await apiJson(`/api/oauth/tokens/${encodeURIComponent(t.token_id)}`, { method: "DELETE" });
+          toast(`Revoked token for ${t.client_name}`);
+          void refreshOAuth();
+        });
+        head.append(title, revBtn);
+        const meta = document.createElement("div");
+        meta.className = "item-meta";
+        meta.textContent = `scope:${t.scope} · issued ${fmtTime(t.created_at)}${t.last_used_at ? ` · last used ${fmtTime(t.last_used_at)}` : ""}`;
+        card.append(head, meta);
+        tokBox.appendChild(card);
+      }
+    }
+
+    const cliBox = $("oauthClientList");
+    cliBox.textContent = "";
+    const clients = data.clients || [];
+    if (clients.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-line";
+      empty.textContent = "No registered OAuth clients yet. Clients register automatically via DCR.";
+      cliBox.appendChild(empty);
+    } else {
+      for (const c of clients) {
+        const card = document.createElement("div");
+        card.className = "item-card";
+        const head = document.createElement("div");
+        head.className = "item-head";
+        const title = document.createElement("span");
+        title.className = "item-title";
+        title.textContent = `${c.client_name} (${c.client_id})`;
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn-subtle danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async () => {
+          await apiJson(`/api/oauth/clients/${encodeURIComponent(c.client_id)}`, { method: "DELETE" });
+          toast(`Deleted OAuth client ${c.client_id}`);
+          void refreshOAuth();
+        });
+        head.append(title, delBtn);
+        const meta = document.createElement("div");
+        meta.className = "item-meta";
+        meta.textContent = `${c.token_endpoint_auth_method} · callbacks: ${(c.redirect_uris || []).join(", ")}`;
+        card.append(head, meta);
+        cliBox.appendChild(card);
+      }
+    }
+  } catch (err) {
+    console.error(err);
   }
 }
 
@@ -1714,6 +1793,28 @@ function wireEvents() {
       $("mcpToken").value = "";
       toast("MCP rig mounted");
       await Promise.all([refreshMcp(), refreshStatus()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("refreshOAuthBtn").addEventListener("click", () => void refreshOAuth());
+  $("oauthClientForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await apiJson("/api/oauth/clients", {
+        method: "POST",
+        body: JSON.stringify({
+          client_name: $("oauthClientName").value.trim(),
+          redirect_uris: [$("oauthRedirectUri").value.trim()],
+          token_endpoint_auth_method: "client_secret_post",
+        }),
+      });
+      $("oauthClientName").value = "";
+      $("oauthRedirectUri").value = "";
+      $("oauthCreatedSecret").textContent = `Client ID: ${res.client_id} | Secret: ${res.client_secret || "(public)"}`;
+      toast("Manual OAuth client created — copy secret now");
+      void refreshOAuth();
     } catch (err) {
       toast(err.message);
     }

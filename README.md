@@ -112,6 +112,15 @@ cloudflared tunnel --url http://127.0.0.1:3927
 
 Then open **`/admin` → MCP Links**, add `https://<your-tunnel-host>/mcp` + the same Bearer token, and click **Probe**.
 
+### Connect Gemini Web / Claude Web / ChatGPT to Erebus (Inbound MCP OAuth 2.1)
+
+Erebus ships with a built-in single-user **OAuth 2.1 + PKCE + Dynamic Client Registration** layer (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`):
+
+1. In **Gemini (`gemini.google.com` → Connected Apps → Add a custom app)**, **Claude Web**, or **ChatGPT Connectors**, enter your remote MCP URL directly: `https://<your-erebus-domain>/mcp`.
+2. Choose **OAuth** (Dynamic Client Registration works automatically — no manual Client ID/Secret needed).
+3. Approve the link on Erebus's **Blackwall Authorization screen** using your `EREBUS_TOKEN` (or 1-click if already unlocked via cookie).
+4. Manage or revoke connected OAuth apps anytime in **`/admin` → MCP Links**.
+
 ---
 
 ## 5. Optional Telegram Bot Webhook
