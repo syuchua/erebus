@@ -1388,9 +1388,17 @@ export class ErebusAgent extends DurableObject<Env> {
     return this.toPublicConfig(next);
   }
 
-  async getMessages(limit = 80): Promise<{
+  async getMessages(limit = 200): Promise<{
     total: number;
-    messages: Array<{ role: string; text: string; thinking?: string; tool_name?: string; is_error?: boolean }>;
+    messages: Array<{
+      role: string;
+      text: string;
+      thinking?: string;
+      tool_call_id?: string;
+      tool_name?: string;
+      is_error?: boolean;
+      tool_calls?: Array<{ id: string; name: string; args_json: string }>;
+    }>;
   }> {
     const snap = this.loadSnapshot();
     if (!snap) return { total: 0, messages: [] };
@@ -1408,8 +1416,18 @@ export class ErebusAgent extends DurableObject<Env> {
             role: m.role,
             text: m.text,
             ...(m.thinking ? { thinking: m.thinking } : {}),
+            ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
             ...(m.tool_name ? { tool_name: m.tool_name } : {}),
             ...(m.is_error ? { is_error: m.is_error } : {}),
+            ...(m.tool_calls && m.tool_calls.length > 0
+              ? {
+                  tool_calls: m.tool_calls.map((tc) => ({
+                    id: tc.id,
+                    name: tc.name,
+                    args_json: JSON.stringify(tc.arguments || {}, null, 2),
+                  })),
+                }
+              : {}),
           })),
       };
     } finally {

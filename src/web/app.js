@@ -921,7 +921,7 @@ function createToolLogLine(name, args, isMcp) {
 
 async function refreshMessages() {
   try {
-    const data = await apiJson("/api/messages?limit=80");
+    const data = await apiJson("/api/messages?limit=200");
     const feed = $("chatFeed");
     feed.textContent = "";
     if (!data.messages || data.messages.length === 0) {
@@ -929,32 +929,77 @@ async function refreshMessages() {
       return;
     }
 
-    let pendingTools = [];
+    let currentTurn = null;
+    let turnTexts = [];
+    let turnThinkings = [];
+    let callArgsById = new Map();
+
+    const ensureTurn = () => {
+      if (!currentTurn) {
+        currentTurn = createAssistantTurnNode();
+        turnTexts = [];
+        turnThinkings = [];
+        callArgsById = new Map();
+      }
+      return currentTurn;
+    };
+
+    const flushTurn = () => {
+      if (!currentTurn) return;
+      const combinedThink = turnThinkings.filter(Boolean).join("\n\n");
+      if (combinedThink) {
+        currentTurn.thinkingBox.hidden = false;
+        currentTurn.thinkPre.textContent = combinedThink;
+      }
+      const combinedText = turnTexts.filter(Boolean).join("\n\n");
+      if (combinedText) {
+        renderMarkdown(currentTurn.body, combinedText);
+      }
+      // Drop completely empty turns (no text, no thinking, no tool logs)
+      if (!combinedText && !combinedThink && currentTurn.toolStack.children.length === 0) {
+        currentTurn.el.remove();
+      }
+      currentTurn = null;
+      turnTexts = [];
+      turnThinkings = [];
+      callArgsById = new Map();
+    };
+
     for (const m of data.messages) {
       if (m.role === "user") {
-        pendingTools = [];
+        flushTurn();
         appendUserMessage(m.text || "");
-      } else if (m.role === "tool") {
-        pendingTools.push(m);
       } else if (m.role === "assistant") {
-        const node = createAssistantTurnNode();
-        if (pendingTools.length > 0) {
-          for (const t of pendingTools) {
-            const line = createToolLogLine(t.tool_name || "tool", {}, String(t.tool_name || "").startsWith("mcp__"));
-            line.details.classList.remove("running");
-            if (t.is_error) line.details.classList.add("err");
-            line.meta.textContent = t.is_error ? "error" : "ok";
-            line.outPre.textContent = t.text || "";
-            node.toolStack.appendChild(line.details);
+        ensureTurn();
+        if (Array.isArray(m.tool_calls)) {
+          for (const tc of m.tool_calls) {
+            if (tc.id) callArgsById.set(tc.id, tc.args_json || "{}");
           }
-          pendingTools = [];
         }
-        if (m.thinking) {
-          node.thinkingBox.hidden = false;
-          node.thinkPre.textContent = m.thinking;
+        if (m.thinking && m.thinking.trim()) turnThinkings.push(m.thinking.trim());
+        if (m.text && m.text.trim()) turnTexts.push(m.text.trim());
+      } else if (m.role === "tool_result" || m.role === "tool") {
+        const node = ensureTurn();
+        let parsedArgs = {};
+        if (m.tool_call_id && callArgsById.has(m.tool_call_id)) {
+          try {
+            parsedArgs = JSON.parse(callArgsById.get(m.tool_call_id));
+          } catch {}
         }
-        renderMarkdown(node.body, m.text || "");
+        const toolName = m.tool_name || "tool";
+        const line = createToolLogLine(toolName, parsedArgs, toolName.startsWith("mcp__"));
+        line.details.classList.remove("running");
+        if (m.is_error) line.details.classList.add("err");
+        line.meta.textContent = m.is_error ? "error" : "ok";
+        line.outPre.textContent = m.text || "(empty)";
+        node.toolStack.appendChild(line.details);
       }
+    }
+    flushTurn();
+
+    if (feed.children.length === 0) {
+      renderEmptyHero();
+      return;
     }
     scrollToBottom();
   } catch (err) {
