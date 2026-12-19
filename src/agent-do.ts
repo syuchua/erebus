@@ -11,10 +11,14 @@ import {
 import { getWasmRuntime } from "./wasm-loader.ts";
 import { safeEdgeWebFetch } from "./web-fetch.ts";
 import { sendTelegramMessage } from "./telegram.ts";
+import { DEFAULT_SOUL_PRESET, DEFAULT_SYSTEM_PROMPT, SOUL_PRESETS, getSoulPreset } from "./soul.ts";
+import { BUILTIN_SLASH_COMMANDS, parseSlashInput, sanitizeAgentSlug } from "./slash-defs.ts";
 import type {
   ActivityRow,
   AgentConfig,
+  AgentRunState,
   AgentStatus,
+  CustomCommandRow,
   Env,
   McpServerRow,
   MemoryRow,
@@ -22,13 +26,12 @@ import type {
   PublicMcpServer,
   ScheduleRow,
   SessionStatsSummary,
+  SlashCommandInfo,
+  SlashCommandResult,
+  SoulPresetId,
+  SoulPresetInfo,
+  SoulRevisionRow,
 } from "./types.ts";
-
-const DEFAULT_SYSTEM_PROMPT = [
-  "You are EREBUS — an autonomous personal AI agent living inside a Cloudflare Durable Object, powered by the freestanding zpi-core.wasm kernel.",
-  "You persist across sessions, maintain long-term SQLite memories, schedule self-waking alarms, fetch public web pages, and dynamically connect to external/local MCP servers.",
-  "Be concise, sharp, and proactive. When the user asks you to remember something important, call `memory_save`. When asked to check back or remind later, call `schedule_create`.",
-].join(" ");
 
 const BUILTIN_TOOLS: ZpiToolDefinition[] = [
   {
@@ -197,13 +200,25 @@ function maskKey(k: string): string {
   return `${k.slice(0, 4)}…${k.slice(-4)}`;
 }
 
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
 export class ErebusAgent extends DurableObject<Env> {
   private sql: SqlStorage;
   private turnBusy = false;
+  private runState: AgentRunState = "IDLE";
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    // Allow hibernated WebSockets to answer "ping" -> "pong" without waking the DO.
+    try {
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    } catch {}
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS kv (
@@ -242,8 +257,105 @@ export class ErebusAgent extends DurableObject<Env> {
           summary TEXT NOT NULL,
           detail TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS soul_revisions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          preset TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS custom_commands (
+          name TEXT PRIMARY KEY,
+          description TEXT NOT NULL DEFAULT '',
+          template TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
       `);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // WebSocket Hibernation Broadcast & Lifecycle
+  // -------------------------------------------------------------------------
+
+  private setRunState(state: AgentRunState, detail = ""): void {
+    this.runState = state;
+    this.broadcastWs({
+      type: "state",
+      state,
+      detail,
+      busy: this.turnBusy,
+      ts: Date.now(),
+    });
+  }
+
+  private broadcastWs(payload: Record<string, unknown>): void {
+    let encoded: string;
+    try {
+      encoded = JSON.stringify(payload);
+    } catch {
+      return;
+    }
+    const sockets = this.ctx.getWebSockets("client");
+    for (const ws of sockets) {
+      try {
+        ws.send(encoded);
+      } catch {
+        try {
+          ws.close(1011, "send failed");
+        } catch {}
+      }
+    }
+  }
+
+  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    if (typeof message !== "string") return;
+    if (message === "ping") {
+      try {
+        ws.send("pong");
+      } catch {}
+      return;
+    }
+    try {
+      const parsed = JSON.parse(message) as { type?: string };
+      if (parsed.type === "ping") {
+        ws.send(JSON.stringify({ type: "pong", state: this.runState, busy: this.turnBusy, ts: Date.now() }));
+      }
+    } catch {}
+  }
+
+  override webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    try {
+      ws.close(code || 1000, reason || "");
+    } catch {}
+  }
+
+  override webSocketError(ws: WebSocket): void {
+    try {
+      ws.close(1011, "socket error");
+    } catch {}
+  }
+
+  private handleWebSocketUpgrade(request: Request): Response {
+    const upgrade = request.headers.get("upgrade") || "";
+    if (upgrade.toLowerCase() !== "websocket") {
+      return new Response("Expected Upgrade: websocket", { status: 426 });
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, ["client"]);
+    try {
+      server.send(
+        JSON.stringify({
+          type: "hello",
+          agent_id: this.getAgentId(),
+          state: this.runState,
+          busy: this.turnBusy,
+          ts: Date.now(),
+        }),
+      );
+    } catch {}
+    return new Response(null, { status: 101, webSocket: client });
   }
 
   // -------------------------------------------------------------------------
@@ -267,18 +379,43 @@ export class ErebusAgent extends DurableObject<Env> {
     this.sql.exec("DELETE FROM kv WHERE key = ?", key);
   }
 
+  private getAgentId(): string {
+    return this.getKv("agent_id") || (this.env.EREBUS_AGENT_ID || "primary").trim() || "primary";
+  }
+
+  setAgentIdentity(agentId: string): void {
+    const clean = sanitizeAgentSlug(agentId, "primary");
+    if (this.getKv("agent_id") !== clean) {
+      this.setKv("agent_id", clean);
+    }
+  }
+
   private logActivity(kind: string, summary: string, detail = ""): void {
+    const ts = Date.now();
     this.sql.exec(
       "INSERT INTO activity_log (ts, kind, summary, detail) VALUES (?, ?, ?, ?)",
-      Date.now(),
+      ts,
       kind,
       summary.slice(0, 240),
       detail.slice(0, 4000),
     );
-    // Keep log bounded to latest 200 rows.
+    this.sql.exec("DELETE FROM activity_log WHERE id NOT IN (SELECT id FROM activity_log ORDER BY id DESC LIMIT 200)");
+    this.broadcastWs({ type: "activity", kind, summary: summary.slice(0, 240), ts });
+  }
+
+  private recordSoulRevision(preset: string, prompt: string, note: string): void {
+    const latest = this.sql
+      .exec<{ prompt: string; preset: string }>("SELECT preset, prompt FROM soul_revisions ORDER BY id DESC LIMIT 1")
+      .toArray()[0];
+    if (latest && latest.prompt === prompt && latest.preset === preset) return;
     this.sql.exec(
-      "DELETE FROM activity_log WHERE id NOT IN (SELECT id FROM activity_log ORDER BY id DESC LIMIT 200)",
+      "INSERT INTO soul_revisions (preset, prompt, note, created_at) VALUES (?, ?, ?, ?)",
+      preset,
+      prompt,
+      note.slice(0, 120),
+      Date.now(),
     );
+    this.sql.exec("DELETE FROM soul_revisions WHERE id NOT IN (SELECT id FROM soul_revisions ORDER BY id DESC LIMIT 30)");
   }
 
   private loadConfig(): AgentConfig {
@@ -289,6 +426,7 @@ export class ErebusAgent extends DurableObject<Env> {
       endpoint: this.env.LLM_ENDPOINT || defaultEndpointFor(envProvider),
       model: this.env.LLM_MODEL || "gpt-4.1-mini",
       api_key: this.env.LLM_API_KEY || "",
+      soul_preset: DEFAULT_SOUL_PRESET,
       system_prompt: DEFAULT_SYSTEM_PROMPT,
       thinking_level: "off",
       context_mode: "auto",
@@ -298,11 +436,13 @@ export class ErebusAgent extends DurableObject<Env> {
     try {
       const parsed = JSON.parse(raw) as Partial<AgentConfig>;
       const provider = parsed.provider || defaults.provider;
+      const preset = parsed.soul_preset || defaults.soul_preset;
       return {
         provider,
         endpoint: parsed.endpoint || defaults.endpoint || defaultEndpointFor(provider),
         model: parsed.model || defaults.model,
         api_key: parsed.api_key ?? defaults.api_key,
+        soul_preset: preset,
         system_prompt: parsed.system_prompt || defaults.system_prompt,
         thinking_level: parsed.thinking_level || defaults.thinking_level,
         context_mode: parsed.context_mode || defaults.context_mode,
@@ -360,7 +500,6 @@ export class ErebusAgent extends DurableObject<Env> {
     const rt = await getWasmRuntime();
     const cfg = this.loadConfig();
 
-    // Inject top recent long-term memories into system prompt dynamically.
     const recentMems = this.sql
       .exec<MemoryRow>("SELECT id, title, content, tags, created_at, updated_at FROM memories ORDER BY updated_at DESC LIMIT 12")
       .toArray();
@@ -386,7 +525,6 @@ export class ErebusAgent extends DurableObject<Env> {
     if (snap) {
       try {
         session.importState(snap);
-        // Re-apply latest hot config (including fresh memories in system_prompt)
         session.updateConfig({
           provider: cfg.provider,
           endpoint: cfg.endpoint,
@@ -401,7 +539,6 @@ export class ErebusAgent extends DurableObject<Env> {
       }
     }
 
-    // Dynamically connect enabled external/local Streamable HTTP MCP servers.
     const servers = this.sql
       .exec<McpServerRow>("SELECT name, url, token, enabled, created_at FROM mcp_servers WHERE enabled = 1 ORDER BY name ASC")
       .toArray();
@@ -540,7 +677,7 @@ export class ErebusAgent extends DurableObject<Env> {
   }
 
   // -------------------------------------------------------------------------
-  // Durable Object Alarm Loop (Autonomous Wakeup)
+  // Durable Object Alarm Loop (Autonomous Wakeup + Live WS Push)
   // -------------------------------------------------------------------------
 
   private async reconcileAlarm(): Promise<number | null> {
@@ -556,6 +693,43 @@ export class ErebusAgent extends DurableObject<Env> {
     return nextAt;
   }
 
+  private async executeScheduleJob(job: ScheduleRow, source: "alarm" | "manual"): Promise<{ ok: boolean; text: string; error?: string }> {
+    const now = Date.now();
+    try {
+      const res = await this.runPrompt(`[Scheduled Alarm: ${job.name}]\n${job.prompt}`, source === "alarm" ? "alarm" : "manual_alarm");
+      const summary = res.text.slice(0, 2000);
+      this.sql.exec("UPDATE schedules SET last_run_at = ?, last_result = ? WHERE id = ?", now, summary, job.id);
+      this.logActivity("alarm", `Ran schedule "${job.name}"`, summary);
+      this.broadcastWs({
+        type: "alarm_fired",
+        id: job.id,
+        name: job.name,
+        text: res.text,
+        ts: now,
+      });
+
+      const cfg = this.loadConfig();
+      const chatId = cfg.telegram_chat_id || this.env.TELEGRAM_ALLOWED_CHAT_ID || "";
+      if (this.env.TELEGRAM_BOT_TOKEN && chatId) {
+        await sendTelegramMessage(this.env.TELEGRAM_BOT_TOKEN, chatId, `⏰ [Erebus · ${job.name}]\n\n${res.text}`);
+      }
+      return { ok: true, text: res.text };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.sql.exec("UPDATE schedules SET last_run_at = ?, last_result = ? WHERE id = ?", now, `Error: ${msg}`, job.id);
+      this.logActivity("error", `Schedule "${job.name}" failed`, msg);
+      this.broadcastWs({
+        type: "alarm_fired",
+        id: job.id,
+        name: job.name,
+        text: "",
+        error: msg,
+        ts: now,
+      });
+      return { ok: false, text: "", error: msg };
+    }
+  }
+
   override async alarm(): Promise<void> {
     const now = Date.now();
     const due = this.sql
@@ -566,33 +740,463 @@ export class ErebusAgent extends DurableObject<Env> {
       .toArray();
 
     for (const job of due) {
-      // Persist schedule advancement BEFORE executing external LLM fetch so retries don't double-fire.
       if (job.interval_sec > 0) {
         const nextRun = Math.max(now + job.interval_sec * 1000, job.run_at + job.interval_sec * 1000);
         this.sql.exec("UPDATE schedules SET run_at = ?, last_run_at = ? WHERE id = ?", nextRun, now, job.id);
       } else {
         this.sql.exec("UPDATE schedules SET enabled = 0, last_run_at = ? WHERE id = ?", now, job.id);
       }
-
-      try {
-        const res = await this.runPrompt(`[Scheduled Alarm: ${job.name}]\n${job.prompt}`, "alarm");
-        const summary = res.text.slice(0, 2000);
-        this.sql.exec("UPDATE schedules SET last_result = ? WHERE id = ?", summary, job.id);
-        this.logActivity("alarm", `Ran schedule "${job.name}"`, summary);
-
-        const cfg = this.loadConfig();
-        const chatId = cfg.telegram_chat_id || this.env.TELEGRAM_ALLOWED_CHAT_ID || "";
-        if (this.env.TELEGRAM_BOT_TOKEN && chatId) {
-          await sendTelegramMessage(this.env.TELEGRAM_BOT_TOKEN, chatId, `⏰ [Erebus · ${job.name}]\n\n${res.text}`);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.sql.exec("UPDATE schedules SET last_result = ? WHERE id = ?", `Error: ${msg}`, job.id);
-        this.logActivity("error", `Schedule "${job.name}" failed`, msg);
-      }
+      await this.executeScheduleJob(job, "alarm");
     }
 
     await this.reconcileAlarm();
+  }
+
+  async runScheduleNow(id: number): Promise<{ ok: boolean; name: string; text: string; error?: string }> {
+    const job = this.sql
+      .exec<ScheduleRow>(
+        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result FROM schedules WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    if (!job) throw new Error(`Schedule #${id} not found`);
+    const result = await this.executeScheduleJob(job, "manual");
+    return { ok: result.ok, name: job.name, text: result.text, ...(result.error ? { error: result.error } : {}) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Unified Slash Command Engine (Shared by Web PWA & Telegram)
+  // -------------------------------------------------------------------------
+
+  listCustomCommands(): CustomCommandRow[] {
+    return this.sql
+      .exec<CustomCommandRow>("SELECT name, description, template, created_at FROM custom_commands ORDER BY name ASC")
+      .toArray();
+  }
+
+  upsertCustomCommand(input: { name: string; description?: string; template: string }): CustomCommandRow {
+    const cleanName = input.name.trim().toLowerCase().replace(/^\/+/, "").replace(/[^a-z0-9_-]/g, "");
+    if (!cleanName || cleanName.length > 24) throw new Error("Command name must be 1–24 chars (a-z, 0-9, -, _)");
+    if (BUILTIN_SLASH_COMMANDS.some((c) => c.name === cleanName)) {
+      throw new Error(`/${cleanName} is a built-in command and cannot be overwritten`);
+    }
+    const template = input.template.trim();
+    if (!template) throw new Error("template is required");
+    const desc = (input.description || "").trim().slice(0, 140) || "Custom prompt template";
+    const now = Date.now();
+    this.sql.exec(
+      "INSERT INTO custom_commands (name, description, template, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET description = excluded.description, template = excluded.template",
+      cleanName,
+      desc,
+      template,
+      now,
+    );
+    this.logActivity("command", `Saved custom command /${cleanName}`);
+    return { name: cleanName, description: desc, template, created_at: now };
+  }
+
+  deleteCustomCommand(name: string): boolean {
+    const clean = name.trim().toLowerCase().replace(/^\/+/, "");
+    const existing = this.sql.exec<{ name: string }>("SELECT name FROM custom_commands WHERE name = ?", clean).toArray();
+    if (existing.length === 0) return false;
+    this.sql.exec("DELETE FROM custom_commands WHERE name = ?", clean);
+    this.logActivity("command", `Deleted custom command /${clean}`);
+    return true;
+  }
+
+  listSlashCommands(): SlashCommandInfo[] {
+    const custom = this.listCustomCommands().map<SlashCommandInfo>((c) => ({
+      name: c.name,
+      usage: `/${c.name}${c.template.includes("{{args}}") ? " <args>" : ""}`,
+      description: c.description,
+      category: "custom",
+    }));
+    return [...BUILTIN_SLASH_COMMANDS, ...custom];
+  }
+
+  async searchContextIndex(query: string): Promise<string> {
+    const snap = this.loadSnapshot();
+    if (!snap) return "(no active session context indexed yet)";
+    const rt = await getWasmRuntime();
+    const cfg = this.loadConfig();
+    const s = rt.createSession({ provider: cfg.provider, model: cfg.model, context_mode: cfg.context_mode });
+    try {
+      s.importState(snap);
+      return s.searchContext(query, { limit: 5 }) || "(no matches in BM25 off-context index)";
+    } finally {
+      s.destroy();
+    }
+  }
+
+  async executeSlashCommand(rawInput: string): Promise<SlashCommandResult> {
+    const parsed = parseSlashInput(rawInput);
+    if (!parsed) return { handled: false };
+    const { name, args } = parsed;
+
+    switch (name) {
+      case "help":
+      case "start": {
+        const all = this.listSlashCommands();
+        const lines = all.map((c) => `\`${c.usage}\` — ${c.description}`);
+        return {
+          handled: true,
+          kind: "reply",
+          title: "SLASH COMMANDS",
+          text: lines.join("\n"),
+        };
+      }
+
+      case "status": {
+        const st = await this.getStatus();
+        const nextStr = st.next_alarm_at ? new Date(st.next_alarm_at).toISOString() : "none";
+        const lines = [
+          `DO Instance: \`${st.agent_id}\` · State: \`${st.state}\``,
+          `Kernel: \`zpi-core.wasm ${st.wasm.version}\` (${st.wasm.target})`,
+          `Model: \`${st.config.provider} / ${st.config.model}\` · Thinking: \`${st.config.thinking_level}\``,
+          `Soul: \`${st.config.soul_preset}\` · Context Mode: \`${st.config.context_mode}\``,
+          `SQLite Vault: **${st.counts.memories}** memories · **${st.counts.active_schedules}** active alarms · **${st.counts.enabled_mcp_servers}** MCP rigs`,
+          `Next Alarm: \`${nextStr}\` · Live WS Clients: **${st.ws_clients}**`,
+        ];
+        return { handled: true, kind: "reply", title: "SYSTEM TELEMETRY", text: lines.join("\n") };
+      }
+
+      case "cost": {
+        const st = await this.getStatus();
+        if (!st.stats) {
+          return { handled: true, kind: "reply", title: "TOKEN & BM25 METRICS", text: "No turns recorded in the active thread yet." };
+        }
+        const s = st.stats;
+        const hitPct = `${Math.round((s.usage.cache_hit_ratio || 0) * 100)}%`;
+        const lines = [
+          `Turns: **${s.turns}** · Messages: **${s.messages}** · Compactions: **${s.compactions}**`,
+          `Estimated Context: **${s.estimated_context_tokens.toLocaleString()}** tokens`,
+          `Usage: in **${s.usage.input_tokens.toLocaleString()}** / out **${s.usage.output_tokens.toLocaleString()}** / total **${s.usage.total_tokens.toLocaleString()}**`,
+          `Prompt Cache: read **${s.usage.cache_read_tokens.toLocaleString()}** · write **${s.usage.cache_write_tokens.toLocaleString()}** · hit rate **${hitPct}**`,
+          `BM25 Context Mode (\`${s.context_mode.mode}\`): **${s.context_mode.indexed_count}** indexed · saved **${formatBytes(s.context_mode.bytes_saved_total)}** (~${s.context_mode.tokens_saved_estimate.toLocaleString()} tokens)`,
+        ];
+        return { handled: true, kind: "reply", title: "TOKEN & BM25 METRICS", text: lines.join("\n") };
+      }
+
+      case "soul": {
+        const cfg = this.loadConfig();
+        if (!args) {
+          const list = SOUL_PRESETS.map((p) => `- \`${p.id}\` (${p.label})${cfg.soul_preset === p.id ? " **[ACTIVE]**" : ""} — ${p.tagline}`).join("\n");
+          return {
+            handled: true,
+            kind: "reply",
+            title: `SOUL // ${cfg.soul_preset.toUpperCase()}`,
+            text: `${list}\n\nSwitch with \`/soul blackwall\`, \`/soul minimal\`, or \`/soul watchdog\`, or customize in \`/admin\`.`,
+          };
+        }
+        const preset = getSoulPreset(args.toLowerCase());
+        if (!preset) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "SOUL ERROR",
+            text: `Unknown soul preset \`${args}\`. Available: \`blackwall\`, \`minimal\`, \`watchdog\`.`,
+          };
+        }
+        await this.updateConfig({ soul_preset: preset.id, system_prompt: preset.prompt });
+        return {
+          handled: true,
+          kind: "reply",
+          title: `SOUL ENGAGED // ${preset.label}`,
+          text: `Active persona switched to **${preset.label}**.\n${preset.tagline}`,
+          action: { type: "refresh_status" },
+        };
+      }
+
+      case "model": {
+        const cfg = this.loadConfig();
+        if (!args) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "ACTIVE MODEL",
+            text: `Provider: \`${cfg.provider}\`\nModel: \`${cfg.model}\`\nEndpoint: \`${cfg.endpoint}\`\n\nSwitch model with \`/model <model-id>\` or edit full routing in \`/admin\`.`,
+          };
+        }
+        const nextModel = args.trim();
+        await this.updateConfig({ model: nextModel });
+        return {
+          handled: true,
+          kind: "reply",
+          title: "MODEL UPDATED",
+          text: `Switched model to \`${nextModel}\` on provider \`${cfg.provider}\`.`,
+          action: { type: "refresh_status" },
+        };
+      }
+
+      case "thinking": {
+        const allowed: AgentConfig["thinking_level"][] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        const cfg = this.loadConfig();
+        if (!args) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "THINKING LEVEL",
+            text: `Current: \`${cfg.thinking_level}\`. Options: ${allowed.map((x) => `\`${x}\``).join(", ")}.`,
+          };
+        }
+        const lvl = args.toLowerCase() as AgentConfig["thinking_level"];
+        if (!allowed.includes(lvl)) {
+          return { handled: true, kind: "reply", title: "INVALID LEVEL", text: `Use one of: ${allowed.join(", ")}` };
+        }
+        await this.updateConfig({ thinking_level: lvl });
+        return {
+          handled: true,
+          kind: "reply",
+          title: "THINKING UPDATED",
+          text: `Reasoning effort set to \`${lvl}\`.`,
+          action: { type: "refresh_status" },
+        };
+      }
+
+      case "remember": {
+        if (!args) {
+          return { handled: true, kind: "reply", title: "USAGE", text: "`/remember <title> :: <content>` (or `/remember <note>`)" };
+        }
+        let title = "";
+        let content = "";
+        const sepIdx = args.indexOf("::");
+        if (sepIdx !== -1) {
+          title = args.slice(0, sepIdx).trim();
+          content = args.slice(sepIdx + 2).trim();
+        } else {
+          content = args.trim();
+          title = content.slice(0, 44) + (content.length > 44 ? "…" : "");
+        }
+        if (!title || !content) {
+          return { handled: true, kind: "reply", title: "USAGE", text: "Provide both title and content." };
+        }
+        const row = this.saveMemory(title, content, "slash");
+        return {
+          handled: true,
+          kind: "reply",
+          title: `ENGRAM SAVED #${row.id}`,
+          text: `**${row.title}**\n${row.content}`,
+          action: { type: "refresh_status" },
+        };
+      }
+
+      case "memory": {
+        const rows = args ? this.searchMemories(args, 15) : this.listMemories(15);
+        if (rows.length === 0) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "SQLITE MEMORY VAULT",
+            text: args ? `No memories matching \`${args}\`.` : "Vault is empty. Use `/remember <title> :: <content>`.",
+          };
+        }
+        const text = rows.map((m) => `- **#${m.id} ${m.title}**${m.tags ? ` \`[${m.tags}]\`` : ""}: ${m.content}`).join("\n");
+        return { handled: true, kind: "reply", title: `MEMORY VAULT (${rows.length})`, text };
+      }
+
+      case "forget": {
+        const id = Number(args);
+        if (!Number.isInteger(id) || id < 1) {
+          return { handled: true, kind: "reply", title: "USAGE", text: "Provide a valid numeric memory ID: `/forget 3`" };
+        }
+        const ok = this.deleteMemory(id);
+        return {
+          handled: true,
+          kind: "reply",
+          title: ok ? "ENGRAM PURGED" : "NOT FOUND",
+          text: ok ? `Deleted memory #${id} from SQLite.` : `Memory #${id} does not exist.`,
+          action: { type: "refresh_status" },
+        };
+      }
+
+      case "search": {
+        if (!args) {
+          return { handled: true, kind: "reply", title: "USAGE", text: "`/search <query>` searches the zpi-core.wasm BM25 off-context index." };
+        }
+        const out = await this.searchContextIndex(args);
+        return { handled: true, kind: "reply", title: `BM25 INDEX // "${args}"`, text: out };
+      }
+
+      case "alarm": {
+        const m = /^(\d+)([smhd])?\s+([\s\S]+)$/i.exec(args);
+        if (!m) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "USAGE",
+            text: "`/alarm <delay> <prompt>` — e.g. `/alarm 300 Check HN front page` or `/alarm 2h Remind me to push the release`",
+          };
+        }
+        const num = Number(m[1]);
+        const unit = (m[2] || "s").toLowerCase();
+        const mult = unit === "m" ? 60 : unit === "h" ? 3600 : unit === "d" ? 86400 : 1;
+        const delaySec = Math.max(10, num * mult);
+        const prompt = m[3].trim();
+        const label = prompt.slice(0, 42) + (prompt.length > 42 ? "…" : "");
+        const row = await this.createSchedule({
+          name: label,
+          prompt,
+          run_at: Date.now() + delaySec * 1000,
+          interval_sec: 0,
+        });
+        return {
+          handled: true,
+          kind: "reply",
+          title: `ALARM ARMED #${row.id}`,
+          text: `**${row.name}**\nFires at \`${new Date(row.run_at).toISOString()}\` (in ${delaySec}s).`,
+          action: { type: "refresh_status" },
+        };
+      }
+
+      case "alarms":
+      case "schedules": {
+        const rows = this.listSchedules();
+        if (rows.length === 0) {
+          return { handled: true, kind: "reply", title: "DURABLE OBJECT ALARMS", text: "No alarms configured. Try `/alarm 120 Summarize my memories`." };
+        }
+        const text = rows
+          .map(
+            (s) =>
+              `- **#${s.id}** \`[${s.enabled ? "ACTIVE" : "DONE"}]\` **${s.name}** · next \`${new Date(s.run_at).toISOString()}\`${s.interval_sec ? ` · every ${s.interval_sec}s` : ""}`,
+          )
+          .join("\n");
+        return { handled: true, kind: "reply", title: `ALARMS (${rows.length})`, text };
+      }
+
+      case "run": {
+        const id = Number(args);
+        if (!Number.isInteger(id) || id < 1) {
+          return { handled: true, kind: "reply", title: "USAGE", text: "`/run <alarm_id>` triggers an existing alarm immediately." };
+        }
+        const res = await this.runScheduleNow(id);
+        return {
+          handled: true,
+          kind: "reply",
+          title: res.ok ? `ALARM EXECUTED // ${res.name}` : `ALARM FAILED // ${res.name}`,
+          text: res.ok ? res.text || "(empty reply)" : `Error: ${res.error}`,
+          action: { type: "refresh_messages" },
+        };
+      }
+
+      case "mcp": {
+        if (args.toLowerCase().startsWith("probe ")) {
+          const target = args.slice(6).trim();
+          const probed = await this.probeMcpServer(target);
+          const tools = probed.tools.map((t) => `\`${t.name}\``).join(", ") || "(none)";
+          return {
+            handled: true,
+            kind: "reply",
+            title: `MCP PROBE // ${target}`,
+            text: `Server: **${probed.serverInfo?.name || "mcp"}** (${probed.protocolVersion})\nTools (${probed.tools.length}): ${tools}`,
+          };
+        }
+        const servers = this.listMcpServers();
+        if (servers.length === 0) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "MCP EXTERNAL RIGS",
+            text: "No external MCP servers linked. Mount your local `zpi mcp serve` in `/admin` → MCP Links.",
+          };
+        }
+        const text = servers.map((s) => `- **${s.name}** \`[${s.enabled ? "ON" : "OFF"}]\` — \`${s.url}\``).join("\n");
+        return { handled: true, kind: "reply", title: `MCP RIGS (${servers.length})`, text: `${text}\n\nRun \`/mcp probe <name>\` to live-check a link.` };
+      }
+
+      case "rewind": {
+        const turns = Math.max(1, Math.min(20, Number(args) || 1));
+        const rw = await this.rewind(turns);
+        return {
+          handled: true,
+          kind: "reply",
+          title: "THREAD REWOUND",
+          text: `Removed **${rw.removed_turns}** turn(s) (${rw.removed_messages} messages). Remaining: ${rw.remaining_messages}.`,
+          action: { type: "refresh_messages" },
+        };
+      }
+
+      case "compact": {
+        const c = await this.compactSession(args);
+        return {
+          handled: true,
+          kind: "reply",
+          title: "CONTEXT COMPACTION",
+          text: c.compacted
+            ? `Compacted context: **${c.before_messages} → ${c.after_messages}** messages.`
+            : "Context is already lean — compaction skipped.",
+          action: { type: "refresh_messages" },
+        };
+      }
+
+      case "reset": {
+        this.resetSession();
+        return {
+          handled: true,
+          kind: "reply",
+          title: "THREAD CLEARED",
+          text: "Active conversation wiped. Long-term SQLite memories and alarms remain intact.",
+          action: { type: "refresh_messages" },
+        };
+      }
+
+      case "agent": {
+        const cur = this.getAgentId();
+        if (!args) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "DURABLE OBJECT INSTANCE",
+            text: `Current DO shard: \`${cur}\`. Switch with \`/agent <name>\` (e.g. \`/agent work\`, \`/agent research\`). Each shard has isolated SQLite storage.`,
+          };
+        }
+        const nextSlug = sanitizeAgentSlug(args, "");
+        if (!nextSlug) {
+          return { handled: true, kind: "reply", title: "INVALID AGENT ID", text: "Use 1–32 chars of `a-z`, `0-9`, `-`, `_`." };
+        }
+        return {
+          handled: true,
+          kind: "reply",
+          title: `SWITCHING DO SHARD → ${nextSlug}`,
+          text: `Routing neural link to Durable Object instance \`${nextSlug}\`.`,
+          action: { type: "switch_agent", value: nextSlug },
+        };
+      }
+
+      case "admin": {
+        return {
+          handled: true,
+          kind: "reply",
+          title: "CONTROL PLANE",
+          text: "Opening `/admin` control plane…",
+          action: { type: "navigate", value: "/admin" },
+        };
+      }
+
+      default: {
+        const custom = this.sql
+          .exec<CustomCommandRow>("SELECT name, description, template, created_at FROM custom_commands WHERE name = ?", name)
+          .toArray()[0];
+        if (custom) {
+          const expanded = custom.template.includes("{{args}}")
+            ? custom.template.replaceAll("{{args}}", args)
+            : args
+              ? `${custom.template}\n\n${args}`
+              : custom.template;
+          return {
+            handled: true,
+            kind: "expand_prompt",
+            command: custom.name,
+            prompt: expanded.trim(),
+          };
+        }
+        return {
+          handled: true,
+          kind: "reply",
+          title: "UNKNOWN COMMAND",
+          text: `Unknown command \`/${name}\`. Type \`/help\` to list available commands.`,
+        };
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -607,6 +1211,8 @@ export class ErebusAgent extends DurableObject<Env> {
     const memCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM memories").one().c;
     const schedCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM schedules WHERE enabled = 1").one().c;
     const mcpCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM mcp_servers WHERE enabled = 1").one().c;
+    const cmdCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM custom_commands").one().c;
+    const revCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM soul_revisions").one().c;
     const nextAlarm = await this.ctx.storage.getAlarm();
 
     let stats: SessionStatsSummary | null = null;
@@ -647,22 +1253,66 @@ export class ErebusAgent extends DurableObject<Env> {
 
     return {
       agent: "erebus",
+      agent_id: this.getAgentId(),
       wasm: ver,
       busy: this.turnBusy,
+      state: this.runState,
+      ws_clients: this.ctx.getWebSockets("client").length,
       config: this.toPublicConfig(cfg),
       counts: {
         memories: memCount,
         active_schedules: schedCount,
         enabled_mcp_servers: mcpCount,
+        custom_commands: cmdCount,
+        soul_revisions: revCount,
       },
       next_alarm_at: nextAlarm,
       stats,
     };
   }
 
-  async updateConfig(patch: Partial<AgentConfig>): Promise<PublicAgentConfig> {
+  listSoulPresets(): SoulPresetInfo[] {
+    return SOUL_PRESETS;
+  }
+
+  listSoulRevisions(limit = 20): SoulRevisionRow[] {
+    return this.sql
+      .exec<SoulRevisionRow>(
+        "SELECT id, preset, prompt, note, created_at FROM soul_revisions ORDER BY id DESC LIMIT ?",
+        Math.min(Math.max(limit, 1), 30),
+      )
+      .toArray();
+  }
+
+  async rollbackSoulRevision(id: number): Promise<PublicAgentConfig> {
+    const rev = this.sql
+      .exec<SoulRevisionRow>("SELECT id, preset, prompt, note, created_at FROM soul_revisions WHERE id = ?", id)
+      .toArray()[0];
+    if (!rev) throw new Error(`Soul revision #${id} not found`);
+    const preset = (["blackwall", "minimal", "watchdog", "custom"].includes(rev.preset) ? rev.preset : "custom") as SoulPresetId;
+    return this.updateConfig({ soul_preset: preset, system_prompt: rev.prompt }, `Rollback to #${id}`);
+  }
+
+  async updateConfig(patch: Partial<AgentConfig>, revisionNote = ""): Promise<PublicAgentConfig> {
     const cur = this.loadConfig();
     const nextProvider = patch.provider ?? cur.provider;
+    let nextPreset: SoulPresetId = patch.soul_preset ?? cur.soul_preset;
+    let nextPrompt = patch.system_prompt !== undefined ? patch.system_prompt : cur.system_prompt;
+
+    if (patch.soul_preset && patch.soul_preset !== "custom" && patch.system_prompt === undefined) {
+      const presetObj = getSoulPreset(patch.soul_preset);
+      if (presetObj) nextPrompt = presetObj.prompt;
+    } else if (patch.system_prompt !== undefined && patch.soul_preset === undefined) {
+      const matched = SOUL_PRESETS.find((p) => p.prompt === patch.system_prompt);
+      nextPreset = matched ? matched.id : "custom";
+    }
+
+    const soulChanged = nextPrompt !== cur.system_prompt || nextPreset !== cur.soul_preset;
+    if (soulChanged) {
+      // Snapshot previous version first so first-time edits can always roll back to default.
+      this.recordSoulRevision(cur.soul_preset, cur.system_prompt, "Previous soul");
+    }
+
     const next: AgentConfig = {
       provider: nextProvider,
       endpoint:
@@ -673,13 +1323,20 @@ export class ErebusAgent extends DurableObject<Env> {
             : cur.endpoint,
       model: patch.model !== undefined ? patch.model.trim() || cur.model : cur.model,
       api_key: patch.api_key !== undefined ? patch.api_key.trim() : cur.api_key,
-      system_prompt: patch.system_prompt !== undefined ? patch.system_prompt : cur.system_prompt,
+      soul_preset: nextPreset,
+      system_prompt: nextPrompt,
       thinking_level: patch.thinking_level ?? cur.thinking_level,
       context_mode: patch.context_mode ?? cur.context_mode,
       telegram_chat_id: patch.telegram_chat_id !== undefined ? patch.telegram_chat_id.trim() : cur.telegram_chat_id,
     };
     this.setKv("config", JSON.stringify(next));
+
+    if (soulChanged) {
+      this.recordSoulRevision(next.soul_preset, next.system_prompt, revisionNote || `Soul: ${next.soul_preset}`);
+    }
+
     this.logActivity("config", `Updated config (${next.provider} / ${next.model})`);
+    this.broadcastWs({ type: "session_updated", reason: "config", ts: Date.now() });
     return this.toPublicConfig(next);
   }
 
@@ -721,6 +1378,7 @@ export class ErebusAgent extends DurableObject<Env> {
       const res = s.rewind(turns);
       this.saveSnapshot(s);
       this.logActivity("session", `Rewound ${res.removed_turns} turn(s)`);
+      this.broadcastWs({ type: "session_updated", reason: "rewind", ts: Date.now() });
       return {
         ok: true,
         removed_turns: res.removed_turns,
@@ -735,6 +1393,7 @@ export class ErebusAgent extends DurableObject<Env> {
   resetSession(): { ok: boolean } {
     this.delKv("session_snapshot");
     this.logActivity("session", "Reset conversation session (long-term memories preserved)");
+    this.broadcastWs({ type: "session_updated", reason: "reset", ts: Date.now() });
     return { ok: true };
   }
 
@@ -746,8 +1405,9 @@ export class ErebusAgent extends DurableObject<Env> {
   }> {
     if (this.turnBusy) throw new Error("Agent is currently running a turn");
     const cfg = this.loadConfig();
-    if (!cfg.api_key) throw new Error("Configure an LLM API key in the Config tab first.");
+    if (!cfg.api_key) throw new Error("Configure an LLM API key in /admin → Models & Keys first.");
     this.turnBusy = true;
+    this.setRunState("THINKING", "compacting context");
     const { session, mcpClients } = await this.openHydratedSession();
     try {
       const res = await session.compact({
@@ -757,6 +1417,7 @@ export class ErebusAgent extends DurableObject<Env> {
       });
       this.saveSnapshot(session);
       this.logActivity("session", `Compacted context (${res.before_messages ?? 0} -> ${res.after_messages ?? 0} msgs)`);
+      this.broadcastWs({ type: "session_updated", reason: "compact", ts: Date.now() });
       return {
         compacted: res.compacted,
         before_messages: res.before_messages,
@@ -767,6 +1428,7 @@ export class ErebusAgent extends DurableObject<Env> {
       await this.closeMcpClients(mcpClients);
       session.destroy();
       this.turnBusy = false;
+      this.setRunState("IDLE");
     }
   }
 
@@ -956,15 +1618,25 @@ export class ErebusAgent extends DurableObject<Env> {
     if (this.turnBusy) throw new Error("Erebus is already processing a turn. Please wait.");
     const cfg = this.loadConfig();
     if (!cfg.api_key) {
-      throw new Error("No LLM API key configured yet. Open the Erebus Web UI → Config tab to configure your model.");
+      throw new Error("No LLM API key configured yet. Open /admin → Models & Keys to configure your model.");
     }
     this.turnBusy = true;
+    this.setRunState("WAKING_DO", source);
     const { session, mcpClients, mcpRouters } = await this.openHydratedSession();
     try {
+      this.setRunState("THINKING", cfg.model);
       const done = await session.runTurn(prompt, {
         maxSteps: 12,
         parallelTools: true,
         transport: (req, onChunk) => fetchSseTransport(req, onChunk, { retries: 2 }),
+        onAction: (act) => {
+          if (act.action === "tool_calls") {
+            const names = act.calls.map((c) => c.name).join(", ");
+            this.setRunState("TOOL_CALL", names);
+          } else if (act.action === "http_request") {
+            this.setRunState("THINKING", cfg.model);
+          }
+        },
         executeTool: async (call) => {
           for (const r of mcpRouters) {
             if (r.isMcpTool(call.name)) return r.executeTool(call);
@@ -977,11 +1649,13 @@ export class ErebusAgent extends DurableObject<Env> {
       const thinking = done.action === "done" ? done.thinking : "";
       const stats = done.action === "done" ? done.stats : session.stats();
       this.logActivity(source, `Turn complete (${cfg.model})`, text.slice(0, 300));
+      this.broadcastWs({ type: "session_updated", reason: source, ts: Date.now() });
       return { text, thinking, turns: stats.turns };
     } finally {
       await this.closeMcpClients(mcpClients);
       session.destroy();
       this.turnBusy = false;
+      this.setRunState("IDLE");
     }
   }
 
@@ -1022,11 +1696,17 @@ export class ErebusAgent extends DurableObject<Env> {
   }
 
   // -------------------------------------------------------------------------
-  // Streaming SSE Chat Endpoint via DO `fetch()` (`/internal/chat`)
+  // Internal HTTP / WebSocket Entrypoint via DO `fetch()`
   // -------------------------------------------------------------------------
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const agentHeader = request.headers.get("x-erebus-agent-id");
+    if (agentHeader) this.setAgentIdentity(agentHeader);
+
+    if (request.method === "GET" && url.pathname === "/internal/ws") {
+      return this.handleWebSocketUpgrade(request);
+    }
     if (request.method === "POST" && url.pathname === "/internal/chat") {
       return this.handleStreamingChat(request);
     }
@@ -1054,12 +1734,13 @@ export class ErebusAgent extends DurableObject<Env> {
     const cfg = this.loadConfig();
     if (!cfg.api_key) {
       return Response.json(
-        { error: "No LLM API key configured. Set provider, endpoint, model, and API key in the Config tab." },
+        { error: "No LLM API key configured. Open /admin → Models & Keys to configure your provider." },
         { status: 400 },
       );
     }
 
     this.turnBusy = true;
+    this.setRunState("WAKING_DO", "hydrating wasm");
     const encoder = new TextEncoder();
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const writer = writable.getWriter();
@@ -1070,14 +1751,18 @@ export class ErebusAgent extends DurableObject<Env> {
       } catch {}
     };
 
+    const toolStartTimes = new Map<string, number>();
+
     const runPromise = (async () => {
       const { session, mcpClients, mcpRouters, mcpStatus } = await this.openHydratedSession();
       try {
         await emit("meta", {
+          agent_id: this.getAgentId(),
           provider: cfg.provider,
           model: cfg.model,
           mcp: mcpStatus,
         });
+        this.setRunState("THINKING", cfg.model);
 
         const done = await session.runTurn(prompt, {
           maxSteps: 12,
@@ -1092,7 +1777,9 @@ export class ErebusAgent extends DurableObject<Env> {
           },
           onAction: (act) => {
             if (act.action === "tool_calls") {
+              this.setRunState("TOOL_CALL", act.calls.map((c) => c.name).join(", "));
               for (const c of act.calls) {
+                toolStartTimes.set(c.id, Date.now());
                 void emit("tool_start", {
                   id: c.id,
                   name: c.name,
@@ -1100,6 +1787,8 @@ export class ErebusAgent extends DurableObject<Env> {
                   is_mcp: mcpRouters.some((r) => r.isMcpTool(c.name)),
                 });
               }
+            } else if (act.action === "http_request") {
+              this.setRunState("THINKING", cfg.model);
             }
           },
           executeTool: async (call) => {
@@ -1109,6 +1798,9 @@ export class ErebusAgent extends DurableObject<Env> {
             return this.executeBuiltinTool(call);
           },
           onToolResult: (call, result, meta) => {
+            const started = toolStartTimes.get(call.id);
+            const durationMs = started ? Math.max(1, Date.now() - started) : 0;
+            toolStartTimes.delete(call.id);
             void emit("tool_end", {
               id: call.id,
               name: call.name,
@@ -1116,6 +1808,7 @@ export class ErebusAgent extends DurableObject<Env> {
               is_error: Boolean(result.is_error),
               indexed: meta.indexed,
               bytes_saved: meta.bytes_saved,
+              duration_ms: durationMs,
             });
           },
         });
@@ -1139,6 +1832,7 @@ export class ErebusAgent extends DurableObject<Env> {
         await this.closeMcpClients(mcpClients);
         session.destroy();
         this.turnBusy = false;
+        this.setRunState("IDLE");
         await writer.close().catch(() => {});
       }
     })();

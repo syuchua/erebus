@@ -1,453 +1,1039 @@
 const $ = (id) => document.getElementById(id);
 
-let authToken = sessionStorage.getItem("erebus_token") || "";
+// ---------------------------------------------------------------------------
+// State & Persistence
+// ---------------------------------------------------------------------------
+
+const STORAGE_AGENT_KEY = "erebus_agent_id";
+const STORAGE_SHARDS_KEY = "erebus_known_shards";
+const STORAGE_TOKEN_KEY = "erebus_token";
+
+function loadKnownShards() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(STORAGE_SHARDS_KEY) || "[]");
+    const set = new Set(["primary", "work", "research", ...(Array.isArray(arr) ? arr : [])]);
+    return [...set];
+  } catch {
+    return ["primary", "work", "research"];
+  }
+}
+
+function saveKnownShard(slug) {
+  const list = loadKnownShards();
+  if (!list.includes(slug)) {
+    list.push(slug);
+    localStorage.setItem(STORAGE_SHARDS_KEY, JSON.stringify(list.slice(0, 16)));
+  }
+}
+
+let activeAgentId = localStorage.getItem(STORAGE_AGENT_KEY) || "primary";
+let activeRoute = location.pathname.startsWith("/admin") ? "/admin" : "/";
+let activeAdminTab = "soul";
+let authToken = localStorage.getItem(STORAGE_TOKEN_KEY) || "";
 let activeAbort = null;
-let busy = false;
+let statusCache = null;
+let slashCommands = [];
+let soulCache = { presets: [], revisions: [], current_preset: "blackwall", current_prompt: "" };
+let customCommandsCache = [];
+
+// WebSocket state
+let ws = null;
+let wsReconnectTimer = null;
+let wsPingTimer = null;
+
+// Slash autocomplete state
+let slashMatches = [];
+let slashIndex = 0;
+
+// Command palette state
+let paletteItems = [];
+let paletteIndex = 0;
 
 // ---------------------------------------------------------------------------
-// Authenticated Fetch Helper
+// Helpers & Safe DOM Markdown
 // ---------------------------------------------------------------------------
+
+let toastTimer = null;
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 2800);
+}
+
+function formatBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function fmtTime(ts) {
+  if (!ts) return "—";
+  try {
+    return new Date(ts).toLocaleString([], {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return String(ts);
+  }
+}
+
 function apiHeaders(extra = {}) {
-  return {
-    ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-    ...extra,
-  };
+  const h = { "X-Erebus-Agent": activeAgentId, ...extra };
+  if (authToken) h.Authorization = `Bearer ${authToken}`;
+  return h;
 }
 
 async function apiJson(path, opts = {}) {
-  const resp = await fetch(path, {
+  const res = await fetch(path, {
+    credentials: "same-origin",
     ...opts,
-    headers: apiHeaders({ "Content-Type": "application/json", ...(opts.headers || {}) }),
+    headers: apiHeaders({
+      ...(opts.body ? { "Content-Type": "application/json" } : {}),
+      ...(opts.headers || {}),
+    }),
   });
-  if (resp.status === 401) {
-    $("authDialog").showModal();
-    throw new Error("Unauthorized — set EREBUS_TOKEN via Auth button.");
+  if (res.status === 401) {
+    openAuthModal();
+    throw new Error("Unauthorized — enter operator access key");
   }
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
-// ---------------------------------------------------------------------------
-// XSS-safe Pure-DOM Markdown Renderer (zero innerHTML)
-// ---------------------------------------------------------------------------
 function appendInline(parent, text) {
-  const re = /(`[^`\n]+`)|(\*\*([^*\n]+)\*\*)|(\*([^*\n]+)\*)/g;
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
   let last = 0;
-  for (const m of text.matchAll(re)) {
-    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
-    if (m[1]) {
-      const c = document.createElement("code");
-      c.textContent = m[1].slice(1, -1);
-      parent.append(c);
-    } else if (m[2]) {
-      const s = document.createElement("strong");
-      s.textContent = m[3];
-      parent.append(s);
-    } else if (m[4]) {
-      const e = document.createElement("em");
-      e.textContent = m[5];
-      parent.append(e);
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    } else {
+      const lm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(tok);
+      if (lm) {
+        const a = document.createElement("a");
+        a.textContent = lm[1];
+        a.href = lm[2];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
     }
-    last = m.index + m[0].length;
+    last = re.lastIndex;
   }
-  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
 }
 
-function renderMarkdown(source) {
-  const frag = document.createDocumentFragment();
-  if (!source) return frag;
-  const lines = source.replace(/\r\n/g, "\n").split("\n");
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) { i++; continue; }
-    const fence = /^(`{3,})\s*([^\s`]*)\s*$/.exec(line);
-    if (fence) {
-      const body = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith(fence[1])) body.push(lines[i++]);
-      if (i < lines.length) i++;
+function renderMarkdown(container, src) {
+  container.textContent = "";
+  const text = String(src || "");
+  if (!text) return;
+  const parts = text.split(/```/);
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      const raw = parts[i];
+      const nl = raw.indexOf("\n");
+      const codeBody = nl === -1 ? raw : raw.slice(nl + 1);
       const pre = document.createElement("pre");
       const code = document.createElement("code");
-      code.textContent = body.join("\n");
-      pre.append(code);
-      frag.append(pre);
+      code.textContent = codeBody.replace(/\n$/, "");
+      pre.appendChild(code);
+      container.appendChild(pre);
       continue;
     }
-    if (/^[-*]\s+/.test(line)) {
-      const ul = document.createElement("ul");
-      while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-        const li = document.createElement("li");
-        appendInline(li, lines[i].replace(/^[-*]\s+/, ""));
-        ul.append(li);
-        i++;
+    const blocks = parts[i].split(/\n{2,}/);
+    for (const blk of blocks) {
+      const trimmed = blk.trim();
+      if (!trimmed) continue;
+      const lines = trimmed.split("\n");
+      if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
+        const ul = document.createElement("ul");
+        for (const l of lines) {
+          const li = document.createElement("li");
+          appendInline(li, l.trim().replace(/^[-*]\s+/, ""));
+          ul.appendChild(li);
+        }
+        container.appendChild(ul);
+      } else if (/^#{1,3}\s+/.test(trimmed) && lines.length === 1) {
+        const h = document.createElement("h3");
+        appendInline(h, trimmed.replace(/^#{1,3}\s+/, ""));
+        container.appendChild(h);
+      } else {
+        const p = document.createElement("p");
+        lines.forEach((line, idx) => {
+          if (idx > 0) p.appendChild(document.createElement("br"));
+          appendInline(p, line);
+        });
+        container.appendChild(p);
       }
-      frag.append(ul);
-      continue;
     }
-    const para = [];
-    while (i < lines.length && lines[i].trim() && !/^(`{3,}|[-*]\s+)/.test(lines[i])) {
-      para.push(lines[i++]);
-    }
-    if (para.length === 0) para.push(lines[i++]);
-    const p = document.createElement("p");
-    appendInline(p, para.join("\n"));
-    frag.append(p);
   }
-  return frag;
 }
 
 // ---------------------------------------------------------------------------
-// Chat Feed Rendering
+// Live Status Bar & Hibernatable WebSocket
 // ---------------------------------------------------------------------------
-function scrollFeed() {
-  const f = $("chatFeed");
-  f.scrollTop = f.scrollHeight;
+
+function setRunIndicator(state, detail = "") {
+  const wrap = $("stateWrap");
+  const dot = $("stateDot");
+  const txt = $("stateText");
+  const clean = state || "IDLE";
+  txt.textContent = detail ? `${clean} · ${detail.slice(0, 22)}` : clean;
+  const active = clean !== "IDLE";
+  wrap.classList.toggle("active", active);
+  dot.className = active ? "dot busy" : "dot ok";
 }
 
-function clearWelcome() {
-  $("chatFeed").querySelector(".welcome")?.remove();
+function setWsIndicator(connected) {
+  const dot = $("wsDot");
+  dot.className = connected ? "dot sm ok" : "dot sm";
 }
 
-function showWelcome() {
-  const f = $("chatFeed");
-  f.replaceChildren();
-  const w = document.createElement("div");
-  w.className = "welcome";
-  const h = document.createElement("h2");
-  h.textContent = "EREBUS // BLACKWALL EDGE";
-  const p = document.createElement("p");
-  p.textContent =
-    "Zero-VPS autonomous personal agent running zpi-core.wasm inside a Cloudflare SQLite Durable Object. Configure your model in Config, save memories, schedule alarms, or mount your laptop over MCP.";
-  w.append(h, p);
-  f.append(w);
-}
-
-function addMsg(role, text = "") {
-  clearWelcome();
-  const box = document.createElement("div");
-  box.className = `msg msg-${role}`;
-  if (role === "user" || role === "assistant") {
-    const r = document.createElement("div");
-    r.className = "msg-role";
-    r.textContent = role === "user" ? "OPERATOR" : "EREBUS";
-    box.append(r);
+function connectWebSocket() {
+  clearTimeout(wsReconnectTimer);
+  clearInterval(wsPingTimer);
+  if (ws) {
+    try {
+      ws.onclose = null;
+      ws.close();
+    } catch {}
+    ws = null;
   }
-  let thinkingPre = null;
-  let thinkingDetails = null;
-  const body = document.createElement("div");
-  body.className = role === "assistant" ? "md" : "";
-  if (text) {
-    if (role === "assistant") body.append(renderMarkdown(text));
-    else body.textContent = text;
-  }
-  box.append(body);
-  $("chatFeed").append(box);
-  scrollFeed();
 
-  let raw = text;
-  return {
-    appendThinking(chunk) {
-      if (!thinkingPre) {
-        thinkingDetails = document.createElement("details");
-        thinkingDetails.className = "thinking";
-        thinkingDetails.open = true;
-        const s = document.createElement("summary");
-        s.textContent = "Thinking";
-        thinkingPre = document.createElement("pre");
-        thinkingDetails.append(s, thinkingPre);
-        body.before(thinkingDetails);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}/api/ws?agent=${encodeURIComponent(activeAgentId)}`;
+
+  try {
+    const sock = new WebSocket(url);
+    ws = sock;
+
+    sock.onopen = () => {
+      setWsIndicator(true);
+      wsPingTimer = setInterval(() => {
+        if (sock.readyState === WebSocket.OPEN) {
+          try {
+            sock.send("ping");
+          } catch {}
+        }
+      }, 45_000);
+    };
+
+    sock.onmessage = (ev) => {
+      if (ev.data === "pong") return;
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
       }
-      thinkingPre.textContent += chunk;
-      scrollFeed();
-    },
-    appendText(chunk) {
-      raw += chunk;
-      body.replaceChildren(renderMarkdown(raw));
-      scrollFeed();
-    },
-    finish() {
-      if (thinkingDetails) thinkingDetails.open = false;
-    },
-  };
+      if (msg.type === "hello" || msg.type === "state") {
+        setRunIndicator(msg.state || "IDLE", msg.detail || "");
+      } else if (msg.type === "alarm_fired") {
+        appendAlarmMessage(msg.name || "Scheduled Alarm", msg.text || "", msg.error || "");
+        toast(`Alarm fired: ${msg.name}`);
+        void refreshStatus();
+        if (activeRoute === "/admin" && activeAdminTab === "alarms") void refreshAlarms();
+      } else if (msg.type === "session_updated") {
+        void refreshStatus();
+      }
+    };
+
+    sock.onclose = () => {
+      setWsIndicator(false);
+      clearInterval(wsPingTimer);
+      if (ws === sock) {
+        wsReconnectTimer = setTimeout(connectWebSocket, 3500);
+      }
+    };
+
+    sock.onerror = () => {
+      setWsIndicator(false);
+    };
+  } catch {
+    setWsIndicator(false);
+  }
 }
 
-function addToolCard(name, args, isMcp = false) {
-  clearWelcome();
-  const d = document.createElement("details");
-  d.className = "tool-card";
-  const s = document.createElement("summary");
-  const dot = document.createElement("span");
-  dot.className = "dot busy";
-  const lbl = document.createElement("span");
-  lbl.textContent = name;
-  const tag = document.createElement("span");
-  tag.className = "tool-tag";
-  tag.textContent = isMcp ? "MCP" : "EDGE";
-  const meta = document.createElement("span");
-  meta.className = "tool-meta";
-  meta.textContent = "running…";
-  s.append(dot, lbl, tag, meta);
-  const pre = document.createElement("pre");
-  pre.textContent = JSON.stringify(args ?? {}, null, 2);
-  d.append(s, pre);
-  $("chatFeed").append(d);
-  scrollFeed();
-  return {
-    finish({ output, is_error, indexed, bytes_saved }) {
-      dot.className = `dot ${is_error ? "err" : "ok"}`;
-      meta.textContent = `${is_error ? "error" : "ok"}${indexed ? ` · BM25 saved ${(bytes_saved / 1024).toFixed(1)} KiB` : ""}`;
-      const out = document.createElement("pre");
-      out.textContent = output || "(empty)";
-      d.append(out);
-      scrollFeed();
-    },
-  };
+// ---------------------------------------------------------------------------
+// Routing (`/` and `/admin`) & Multi-DO Shard Switching
+// ---------------------------------------------------------------------------
+
+function navigate(route, adminTab) {
+  const target = route.startsWith("/admin") ? "/admin" : "/";
+  activeRoute = target;
+  if (adminTab) activeAdminTab = adminTab;
+
+  const nextUrl = target === "/admin" ? `/admin#${activeAdminTab}` : "/";
+  if (location.pathname + location.hash !== nextUrl) {
+    history.pushState({ route: target, tab: activeAdminTab }, "", nextUrl);
+  }
+  applyRouteView();
 }
 
-function setBusy(v, badge = "IDLE") {
-  busy = v;
-  $("runDot").className = `dot ${v ? "busy" : "live"}`;
-  $("statusBadge").textContent = badge;
-  $("sendBtn").disabled = v;
-  $("stopBtn").hidden = !v;
+function applyRouteView() {
+  const isAdmin = activeRoute === "/admin";
+  $("viewChat").hidden = isAdmin;
+  $("viewAdmin").hidden = !isAdmin;
+  $("navChat").classList.toggle("active", !isAdmin);
+  $("navAdmin").classList.toggle("active", isAdmin);
+
+  if (isAdmin) {
+    selectAdminTab(activeAdminTab);
+  } else {
+    $("promptInput").focus();
+  }
+}
+
+function selectAdminTab(tab) {
+  const valid = ["soul", "models", "alarms", "storage", "mcp"];
+  activeAdminTab = valid.includes(tab) ? tab : "soul";
+  document.querySelectorAll(".admin-tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.adminTab === activeAdminTab);
+  });
+  valid.forEach((t) => {
+    $(`pane-${t}`).hidden = t !== activeAdminTab;
+  });
+
+  if (activeAdminTab === "soul") {
+    void refreshSoul();
+    void refreshCommands();
+  } else if (activeAdminTab === "models") {
+    void refreshStatus();
+  } else if (activeAdminTab === "alarms") {
+    void refreshAlarms();
+  } else if (activeAdminTab === "storage") {
+    void refreshMemories();
+    void refreshActivity();
+  } else if (activeAdminTab === "mcp") {
+    void refreshMcp();
+  }
+}
+
+async function switchAgentShard(slug) {
+  const clean = String(slug || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 32);
+  if (!clean) return;
+  activeAgentId = clean;
+  localStorage.setItem(STORAGE_AGENT_KEY, clean);
+  saveKnownShard(clean);
+  $("statAgentId").textContent = clean;
+  $("adminShardLabel").textContent = `DO:${clean}`;
+  toast(`Switched to DO:${clean}`);
+  connectWebSocket();
+  await Promise.all([refreshStatus(), refreshMessages(), refreshCommands()]);
+  if (activeRoute === "/admin") selectAdminTab(activeAdminTab);
 }
 
 // ---------------------------------------------------------------------------
 // Data Refreshers
 // ---------------------------------------------------------------------------
-function fmtBytes(n) {
-  if (!n) return "0 B";
-  return n >= 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${n} B`;
-}
 
 async function refreshStatus() {
-  const st = await apiJson("/api/status");
-  $("healthDot").className = "dot ok";
-  $("statWasm").textContent = `wasm ${st.wasm.version}`;
-  $("statModel").textContent = `${st.config.provider} · ${st.config.model}`;
-  const saved = st.stats?.context_mode?.bytes_saved_total || 0;
-  $("statBm25").textContent = `BM25 ${fmtBytes(saved)}`;
-  $("statCounts").textContent = `${st.counts.memories} mem · ${st.counts.active_schedules} alarms · ${st.counts.enabled_mcp_servers} mcp`;
+  try {
+    const st = await apiJson("/api/status");
+    statusCache = st;
 
-  $("cfgProvider").value = st.config.provider;
-  $("cfgEndpoint").value = st.config.endpoint;
-  $("cfgModel").value = st.config.model;
-  $("cfgThinking").value = st.config.thinking_level;
-  $("cfgContext").value = st.config.context_mode;
-  $("cfgSystem").value = st.config.system_prompt;
-  $("cfgTelegramChat").value = st.config.telegram_chat_id || "";
-  $("cfgKeyHint").textContent = st.config.has_api_key ? `(configured: ${st.config.api_key_hint})` : "(not set)";
-  $("inboundMcpUrl").textContent = `${location.origin}/mcp`;
-  return st;
+    $("statAgentId").textContent = st.agent_id || activeAgentId;
+    $("adminShardLabel").textContent = `DO:${st.agent_id || activeAgentId}`;
+    $("statWasm").textContent = `wasm ${st.wasm.version}`;
+    $("statModel").textContent = st.config.model || "—";
+    if (st.edge) {
+      $("statEdge").textContent = `POP:${st.edge.colo} · ${st.edge.latency_ms}ms`;
+    }
+    setRunIndicator(st.state || (st.busy ? "THINKING" : "IDLE"));
+
+    const soulLabel = (st.config.soul_preset || "blackwall").toUpperCase();
+    $("composerSoul").textContent = soulLabel;
+    $("soulActiveTag").textContent = soulLabel;
+    $("composerCounts").textContent = `${st.counts.memories} mem · ${st.counts.active_schedules} alarms · ${st.counts.enabled_mcp_servers} mcp`;
+
+    // Vitals in /admin -> Models
+    $("vKernel").textContent = `zpi-core ${st.wasm.version}`;
+    if (st.stats) {
+      $("vTurns").textContent = `${st.stats.turns} / ${st.stats.messages}`;
+      $("vBm25").textContent = formatBytes(st.stats.context_mode?.bytes_saved_total || 0);
+      $("vCache").textContent = `${Math.round((st.stats.usage?.cache_hit_ratio || 0) * 100)}%`;
+    } else {
+      $("vTurns").textContent = "0 / 0";
+      $("vBm25").textContent = "0 B";
+      $("vCache").textContent = "0%";
+    }
+
+    // Populate model form if user isn't currently editing it
+    if (document.activeElement?.closest("#cfgForm") == null) {
+      $("cfgProvider").value = st.config.provider || "openai";
+      $("cfgEndpoint").value = st.config.endpoint || "";
+      $("cfgModel").value = st.config.model || "";
+      $("cfgKeyHint").textContent = st.config.has_api_key ? `(saved: ${st.config.api_key_hint})` : "(not set)";
+      $("cfgThinking").value = st.config.thinking_level || "off";
+      $("cfgContext").value = st.config.context_mode || "auto";
+      $("cfgTgChat").value = st.config.telegram_chat_id || "";
+    }
+
+    $("alarmNextMeta").textContent = st.next_alarm_at ? `Next: ${fmtTime(st.next_alarm_at)}` : "Next: none";
+
+    const mcpUrl = `${location.origin}/mcp${activeAgentId !== "primary" ? `?agent=${encodeURIComponent(activeAgentId)}` : ""}`;
+    $("inboundMcpSnippet").textContent = JSON.stringify(
+      {
+        mcpServers: {
+          [`erebus-${activeAgentId}`]: {
+            url: mcpUrl,
+            headers: st.auth_required ? { Authorization: "Bearer <EREBUS_TOKEN>" } : {},
+          },
+        },
+      },
+      null,
+      2,
+    );
+  } catch (err) {
+    setRunIndicator("IDLE");
+    $("statWasm").textContent = "offline";
+    console.error(err);
+  }
 }
 
-async function refreshMessages() {
-  const data = await apiJson("/api/messages?limit=80");
-  const msgs = data.messages || [];
-  if (msgs.length === 0) {
-    showWelcome();
+async function refreshCommands() {
+  try {
+    const data = await apiJson("/api/commands");
+    slashCommands = data.commands || [];
+    customCommandsCache = data.custom || [];
+    renderCustomCommands();
+  } catch {}
+}
+
+function renderCustomCommands() {
+  const box = $("customCmdList");
+  box.textContent = "";
+  if (customCommandsCache.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.textContent = "No custom /commands yet.";
+    box.appendChild(empty);
     return;
   }
-  $("chatFeed").replaceChildren();
-  for (const m of msgs) {
-    if (m.role === "user") {
-      addMsg("user", m.text);
-    } else if (m.role === "assistant") {
-      const card = addMsg("assistant");
-      if (m.thinking) {
-        card.appendThinking(m.thinking);
-        card.finish();
-      }
-      if (m.text) card.appendText(m.text);
-    }
+  for (const c of customCommandsCache) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `/${c.name}`;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn-subtle danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
+      await apiJson(`/api/commands/${encodeURIComponent(c.name)}`, { method: "DELETE" });
+      toast(`Deleted /${c.name}`);
+      void refreshCommands();
+    });
+    head.append(title, del);
+    const body = document.createElement("div");
+    body.className = "item-body";
+    body.textContent = `${c.description}\n${c.template}`;
+    card.append(head, body);
+    box.appendChild(card);
+  }
+}
+
+async function refreshSoul() {
+  try {
+    const data = await apiJson("/api/soul");
+    soulCache = data;
+    renderSoulPane();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function renderSoulPane() {
+  const grid = $("soulPresetGrid");
+  grid.textContent = "";
+  for (const p of soulCache.presets || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `preset-card${soulCache.current_preset === p.id ? " active" : ""}`;
+    const title = document.createElement("span");
+    title.className = "preset-title";
+    title.textContent = p.label;
+    const desc = document.createElement("span");
+    desc.className = "preset-desc";
+    desc.textContent = p.tagline;
+    btn.append(title, desc);
+    btn.addEventListener("click", async () => {
+      await apiJson("/api/config", {
+        method: "POST",
+        body: JSON.stringify({ soul_preset: p.id, system_prompt: p.prompt }),
+      });
+      toast(`Soul engaged: ${p.label}`);
+      await Promise.all([refreshSoul(), refreshStatus()]);
+    });
+    grid.appendChild(btn);
+  }
+
+  if (document.activeElement !== $("soulPromptInput")) {
+    $("soulPromptInput").value = soulCache.current_prompt || "";
+  }
+  $("soulActiveTag").textContent = (soulCache.current_preset || "blackwall").toUpperCase();
+
+  const revList = $("soulRevList");
+  revList.textContent = "";
+  const revs = soulCache.revisions || [];
+  if (revs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.textContent = "Snapshots appear here after your first soul edit.";
+    revList.appendChild(empty);
+    return;
+  }
+  for (const r of revs) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `#${r.id} · ${r.preset.toUpperCase()} (${r.note || "snapshot"})`;
+    const rb = document.createElement("button");
+    rb.type = "button";
+    rb.className = "btn-subtle primary";
+    rb.textContent = "Rollback";
+    rb.addEventListener("click", async () => {
+      await apiJson("/api/soul/rollback", { method: "POST", body: JSON.stringify({ id: r.id }) });
+      toast(`Rolled back to revision #${r.id}`);
+      await Promise.all([refreshSoul(), refreshStatus()]);
+    });
+    head.append(title, rb);
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = fmtTime(r.created_at);
+    const body = document.createElement("div");
+    body.className = "item-body";
+    body.textContent = r.prompt.slice(0, 160) + (r.prompt.length > 160 ? "…" : "");
+    card.append(head, meta, body);
+    revList.appendChild(card);
   }
 }
 
 async function refreshMemories(q = "") {
   const data = await apiJson(`/api/memories${q ? `?q=${encodeURIComponent(q)}` : ""}`);
-  const list = $("memList");
-  list.replaceChildren();
-  const rows = data.memories || [];
-  if (rows.length === 0) {
+  const box = $("memList");
+  box.textContent = "";
+  if (!data.memories || data.memories.length === 0) {
     const empty = document.createElement("div");
-    empty.className = "hint";
-    empty.textContent = "No SQLite memories yet.";
-    list.append(empty);
+    empty.className = "empty-line";
+    empty.textContent = "No SQLite memories stored.";
+    box.appendChild(empty);
     return;
   }
-  for (const m of rows) {
-    const c = document.createElement("div");
-    c.className = "card";
+  for (const m of data.memories) {
+    const card = document.createElement("div");
+    card.className = "item-card";
     const head = document.createElement("div");
-    head.className = "card-head";
-    const t = document.createElement("span");
-    t.className = "card-title";
-    t.textContent = `#${m.id} ${m.title}`;
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `#${m.id} ${m.title}`;
     const del = document.createElement("button");
     del.type = "button";
-    del.className = "mini-btn danger";
-    del.textContent = "×";
-    del.onclick = async () => {
+    del.className = "btn-subtle danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
       await apiJson(`/api/memories/${m.id}`, { method: "DELETE" });
+      toast(`Deleted memory #${m.id}`);
       await Promise.all([refreshMemories($("memSearch").value.trim()), refreshStatus()]);
-    };
-    head.append(t, del);
+    });
+    head.append(title, del);
     const body = document.createElement("div");
-    body.className = "card-body";
+    body.className = "item-body";
     body.textContent = m.content;
     const meta = document.createElement("div");
-    meta.className = "card-meta";
-    meta.textContent = `${m.tags ? `[${m.tags}] · ` : ""}${new Date(m.updated_at).toLocaleString()}`;
-    c.append(head, body, meta);
-    list.append(c);
+    meta.className = "item-meta";
+    meta.textContent = `${m.tags ? `[${m.tags}] · ` : ""}updated ${fmtTime(m.updated_at)}`;
+    card.append(head, body, meta);
+    box.appendChild(card);
   }
 }
 
-async function refreshSchedules() {
-  const [sData, aData] = await Promise.all([apiJson("/api/schedules"), apiJson("/api/activity")]);
-  const list = $("alarmList");
-  list.replaceChildren();
-  const rows = sData.schedules || [];
-  if (rows.length === 0) {
+async function refreshAlarms() {
+  const data = await apiJson("/api/schedules");
+  const box = $("alarmList");
+  box.textContent = "";
+  if (!data.schedules || data.schedules.length === 0) {
     const empty = document.createElement("div");
-    empty.className = "hint";
-    empty.textContent = "No Durable Object alarms scheduled.";
-    list.append(empty);
-  } else {
-    for (const s of rows) {
-      const c = document.createElement("div");
-      c.className = "card";
-      const head = document.createElement("div");
-      head.className = "card-head";
-      const t = document.createElement("span");
-      t.className = "card-title";
-      t.textContent = `#${s.id} [${s.enabled ? "ACTIVE" : "DONE"}] ${s.name}`;
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "mini-btn danger";
-      del.textContent = "×";
-      del.onclick = async () => {
-        await apiJson(`/api/schedules/${s.id}`, { method: "DELETE" });
-        await Promise.all([refreshSchedules(), refreshStatus()]);
-      };
-      head.append(t, del);
-      const body = document.createElement("div");
-      body.className = "card-body";
-      body.textContent = s.prompt;
-      const meta = document.createElement("div");
-      meta.className = "card-meta";
-      meta.textContent = `next: ${new Date(s.run_at).toLocaleString()}${s.interval_sec ? ` · every ${s.interval_sec}s` : " · one-shot"}`;
-      c.append(head, body, meta);
-      if (s.last_result) {
-        const res = document.createElement("div");
-        res.className = "card-meta";
-        res.textContent = `last: ${s.last_result.slice(0, 140)}`;
-        c.append(res);
-      }
-      list.append(c);
-    }
-  }
-
-  const actList = $("activityList");
-  actList.replaceChildren();
-  for (const a of (aData.activity || []).slice(0, 15)) {
-    const c = document.createElement("div");
-    c.className = "card";
-    const meta = document.createElement("div");
-    meta.className = "card-meta";
-    meta.textContent = `${new Date(a.ts).toLocaleTimeString()} · [${a.kind}] ${a.summary}`;
-    c.append(meta);
-    actList.append(c);
-  }
-}
-
-async function refreshMcpServers() {
-  const data = await apiJson("/api/mcp-servers");
-  const list = $("mcpList");
-  list.replaceChildren();
-  const rows = data.servers || [];
-  if (rows.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "hint";
-    empty.textContent = "No remote MCP servers mounted yet.";
-    list.append(empty);
+    empty.className = "empty-line";
+    empty.textContent = "No alarms armed. Create one above or use /alarm 120 <prompt>.";
+    box.appendChild(empty);
     return;
   }
-  for (const s of rows) {
-    const c = document.createElement("div");
-    c.className = "card";
+  for (const s of data.schedules) {
+    const card = document.createElement("div");
+    card.className = "item-card";
     const head = document.createElement("div");
-    head.className = "card-head";
-    const t = document.createElement("span");
-    t.className = "card-title";
-    t.textContent = `${s.name} ${s.has_token ? "🔒" : ""}`;
-    const btns = document.createElement("div");
-    btns.className = "panel-actions";
-    const probe = document.createElement("button");
-    probe.type = "button";
-    probe.className = "mini-btn";
-    probe.textContent = "Probe";
-    const meta = document.createElement("div");
-    meta.className = "card-meta";
-    meta.textContent = s.url;
-    probe.onclick = async () => {
-      probe.disabled = true;
-      meta.textContent = "Probing via zpi-core.wasm…";
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `#${s.id} [${s.enabled ? "ARMED" : "DONE"}] ${s.name}`;
+
+    const actions = document.createElement("div");
+    actions.className = "item-actions";
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.className = "btn-subtle primary";
+    runBtn.textContent = "Run Now";
+    runBtn.addEventListener("click", async () => {
+      runBtn.disabled = true;
+      runBtn.textContent = "Running…";
       try {
-        const r = await apiJson("/api/mcp-servers/probe", {
+        const res = await apiJson(`/api/schedules/${s.id}/run`, { method: "POST" });
+        toast(res.ok ? `Triggered "${s.name}"` : `Failed: ${res.error}`);
+        await Promise.all([refreshAlarms(), refreshActivity(), refreshStatus()]);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        runBtn.disabled = false;
+        runBtn.textContent = "Run Now";
+      }
+    });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn-subtle danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
+      await apiJson(`/api/schedules/${s.id}`, { method: "DELETE" });
+      toast(`Deleted alarm #${s.id}`);
+      await Promise.all([refreshAlarms(), refreshStatus()]);
+    });
+    actions.append(runBtn, del);
+    head.append(title, actions);
+
+    const body = document.createElement("div");
+    body.className = "item-body";
+    body.textContent = s.prompt + (s.last_result ? `\n\nLast output: ${s.last_result.slice(0, 280)}` : "");
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = `next: ${fmtTime(s.run_at)}${s.interval_sec ? ` · every ${s.interval_sec}s` : " · one-shot"}`;
+    card.append(head, body, meta);
+    box.appendChild(card);
+  }
+}
+
+async function refreshActivity() {
+  const data = await apiJson("/api/activity");
+  const box = $("activityList");
+  box.textContent = "";
+  if (!data.activity || data.activity.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.textContent = "No edge activity recorded yet.";
+    box.appendChild(empty);
+    return;
+  }
+  for (const a of data.activity) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = `[${a.kind.toUpperCase()}] ${fmtTime(a.ts)}`;
+    const body = document.createElement("div");
+    body.className = "item-body";
+    body.textContent = a.summary;
+    card.append(meta, body);
+    box.appendChild(card);
+  }
+}
+
+async function refreshMcp() {
+  const data = await apiJson("/api/mcp-servers");
+  const box = $("mcpList");
+  box.textContent = "";
+  if (!data.servers || data.servers.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.textContent = "No outbound MCP rigs mounted.";
+    box.appendChild(empty);
+    return;
+  }
+  for (const s of data.servers) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `${s.name} ${s.has_token ? "🔒" : ""}`;
+
+    const actions = document.createElement("div");
+    actions.className = "item-actions";
+    const probeBtn = document.createElement("button");
+    probeBtn.type = "button";
+    probeBtn.className = "btn-subtle primary";
+    probeBtn.textContent = "Probe";
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-subtle danger";
+    delBtn.textContent = "Remove";
+    actions.append(probeBtn, delBtn);
+    head.append(title, actions);
+
+    const urlLine = document.createElement("div");
+    urlLine.className = "item-meta";
+    urlLine.textContent = s.url;
+
+    const statusLine = document.createElement("div");
+    statusLine.className = "item-body";
+
+    probeBtn.addEventListener("click", async () => {
+      probeBtn.disabled = true;
+      statusLine.textContent = "Probing MCP handshake…";
+      try {
+        const res = await apiJson("/api/mcp-servers/probe", {
           method: "POST",
           body: JSON.stringify({ name: s.name }),
         });
-        meta.textContent = `OK (${r.serverInfo?.name || s.name}) · ${r.tools.length} tool(s): ${r.tools.map((x) => x.name).join(", ")}`;
+        statusLine.textContent = `OK (${res.serverInfo?.name || "mcp"}) · ${res.tools.length} tool(s): ${res.tools.map((t) => t.name).join(", ")}`;
       } catch (err) {
-        meta.textContent = `Failed: ${err.message}`;
+        statusLine.textContent = `Probe failed: ${err.message}`;
       } finally {
-        probe.disabled = false;
+        probeBtn.disabled = false;
       }
-    };
-    const del = document.createElement("button");
-    del.type = "button";
-    del.className = "mini-btn danger";
-    del.textContent = "×";
-    del.onclick = async () => {
+    });
+
+    delBtn.addEventListener("click", async () => {
       await apiJson(`/api/mcp-servers/${encodeURIComponent(s.name)}`, { method: "DELETE" });
-      await Promise.all([refreshMcpServers(), refreshStatus()]);
-    };
-    btns.append(probe, del);
-    head.append(t, btns);
-    c.append(head, meta);
-    list.append(c);
+      toast(`Removed MCP rig "${s.name}"`);
+      await Promise.all([refreshMcp(), refreshStatus()]);
+    });
+
+    card.append(head, urlLine, statusLine);
+    box.appendChild(card);
   }
 }
 
-async function refreshAll() {
-  await refreshStatus();
-  await Promise.all([refreshMessages(), refreshMemories(), refreshSchedules(), refreshMcpServers()]);
+// ---------------------------------------------------------------------------
+// Chat Rendering (Minimal Stream + Single-Line Collapsible Tool Logs)
+// ---------------------------------------------------------------------------
+
+function scrollToBottom() {
+  const sc = $("chatScroll");
+  sc.scrollTop = sc.scrollHeight;
+}
+
+function renderEmptyHero() {
+  const feed = $("chatFeed");
+  feed.textContent = "";
+  const hero = document.createElement("section");
+  hero.className = "hero-empty";
+
+  const kicker = document.createElement("div");
+  kicker.className = "hero-kicker";
+  kicker.textContent = `EREBUS // DO:${activeAgentId.toUpperCase()} // CONTAINMENT ACTIVE`;
+
+  const h1 = document.createElement("h1");
+  h1.textContent = "Zero-VPS Personal Edge Agent";
+
+  const p = document.createElement("p");
+  p.textContent = "Powered by zpi-core.wasm inside a hibernatable Cloudflare Durable Object. Type a message, run a /slash command, or press ⌘K to switch shards and jump to /admin.";
+
+  const chips = document.createElement("div");
+  chips.className = "hero-chips";
+  for (const cmd of ["/status", "/soul", "/memory", "/help"]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "quick-chip";
+    btn.textContent = cmd;
+    btn.addEventListener("click", () => {
+      void submitInput(cmd);
+    });
+    chips.appendChild(btn);
+  }
+
+  hero.append(kicker, h1, p, chips);
+  feed.appendChild(hero);
+}
+
+function clearEmptyHero() {
+  const hero = $("chatFeed").querySelector(".hero-empty");
+  if (hero) hero.remove();
+}
+
+function appendUserMessage(text) {
+  clearEmptyHero();
+  const el = document.createElement("article");
+  el.className = "msg user";
+  const bubble = document.createElement("div");
+  bubble.className = "msg-bubble";
+  bubble.textContent = text;
+  el.appendChild(bubble);
+  $("chatFeed").appendChild(el);
+  scrollToBottom();
+}
+
+function appendSlashReply(cmdInput, title, text) {
+  clearEmptyHero();
+  const el = document.createElement("article");
+  el.className = "msg slash";
+  const head = document.createElement("div");
+  head.className = "msg-header";
+  const tag = document.createElement("span");
+  tag.className = "msg-role-tag accent";
+  tag.textContent = `> ${cmdInput}`;
+  const sub = document.createElement("span");
+  sub.textContent = title;
+  head.append(tag, sub);
+
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  renderMarkdown(body, text);
+
+  el.append(head, body);
+  $("chatFeed").appendChild(el);
+  scrollToBottom();
+}
+
+function appendAlarmMessage(name, text, error = "") {
+  clearEmptyHero();
+  const el = document.createElement("article");
+  el.className = "msg alarm-push";
+  const head = document.createElement("div");
+  head.className = "msg-header";
+  const tag = document.createElement("span");
+  tag.className = "msg-role-tag accent";
+  tag.textContent = `[ALARM PULSE] ${name}`;
+  const ts = document.createElement("span");
+  ts.textContent = fmtTime(Date.now());
+  head.append(tag, ts);
+
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  renderMarkdown(body, error ? `Error: ${error}` : text || "(empty output)");
+  el.append(head, body);
+  $("chatFeed").appendChild(el);
+  scrollToBottom();
+}
+
+function appendErrorMessage(text) {
+  clearEmptyHero();
+  const el = document.createElement("article");
+  el.className = "msg error";
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = text;
+  el.appendChild(body);
+  $("chatFeed").appendChild(el);
+  scrollToBottom();
+}
+
+function createAssistantTurnNode() {
+  clearEmptyHero();
+  const el = document.createElement("article");
+  el.className = "msg assistant";
+
+  const head = document.createElement("div");
+  head.className = "msg-header";
+  const roleTag = document.createElement("span");
+  roleTag.className = "msg-role-tag";
+  roleTag.textContent = "EREBUS";
+  const modelMeta = document.createElement("span");
+  modelMeta.textContent = statusCache?.config?.model || "";
+  head.append(roleTag, modelMeta);
+
+  const toolStack = document.createElement("div");
+  toolStack.className = "tool-stack";
+
+  const thinkingBox = document.createElement("details");
+  thinkingBox.className = "thinking-box";
+  thinkingBox.hidden = true;
+  const thinkSum = document.createElement("summary");
+  thinkSum.textContent = "> [reasoning trace]";
+  const thinkPre = document.createElement("pre");
+  thinkingBox.append(thinkSum, thinkPre);
+
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+
+  el.append(head, toolStack, thinkingBox, body);
+  $("chatFeed").appendChild(el);
+  scrollToBottom();
+
+  return { el, modelMeta, toolStack, thinkingBox, thinkPre, body };
+}
+
+function createToolLogLine(name, args, isMcp) {
+  const details = document.createElement("details");
+  details.className = "tool-line running";
+
+  const summary = document.createElement("summary");
+  const prefix = document.createElement("span");
+  prefix.className = "tl-prefix";
+  prefix.textContent = ">";
+
+  const src = document.createElement("span");
+  src.className = "tl-src";
+  src.textContent = isMcp ? "[MCP]" : "[DO:tool]";
+
+  const title = document.createElement("span");
+  title.className = "tl-name";
+  title.textContent = name;
+
+  const meta = document.createElement("span");
+  meta.className = "tl-meta";
+  meta.textContent = "running…";
+
+  summary.append(prefix, src, title, meta);
+
+  const detail = document.createElement("div");
+  detail.className = "tool-detail";
+  const argsPre = document.createElement("pre");
+  argsPre.textContent = `args: ${JSON.stringify(args || {}, null, 2)}`;
+  const outPre = document.createElement("pre");
+  outPre.textContent = "waiting for result…";
+  detail.append(argsPre, outPre);
+
+  details.append(summary, detail);
+  return { details, meta, outPre };
+}
+
+async function refreshMessages() {
+  try {
+    const data = await apiJson("/api/messages?limit=80");
+    const feed = $("chatFeed");
+    feed.textContent = "";
+    if (!data.messages || data.messages.length === 0) {
+      renderEmptyHero();
+      return;
+    }
+
+    let pendingTools = [];
+    for (const m of data.messages) {
+      if (m.role === "user") {
+        pendingTools = [];
+        appendUserMessage(m.text || "");
+      } else if (m.role === "tool") {
+        pendingTools.push(m);
+      } else if (m.role === "assistant") {
+        const node = createAssistantTurnNode();
+        if (pendingTools.length > 0) {
+          for (const t of pendingTools) {
+            const line = createToolLogLine(t.tool_name || "tool", {}, String(t.tool_name || "").startsWith("mcp__"));
+            line.details.classList.remove("running");
+            if (t.is_error) line.details.classList.add("err");
+            line.meta.textContent = t.is_error ? "error" : "ok";
+            line.outPre.textContent = t.text || "";
+            node.toolStack.appendChild(line.details);
+          }
+          pendingTools = [];
+        }
+        if (m.thinking) {
+          node.thinkingBox.hidden = false;
+          node.thinkPre.textContent = m.thinking;
+        }
+        renderMarkdown(node.body, m.text || "");
+      }
+    }
+    scrollToBottom();
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Streaming SSE Chat Submission
+// Input Submission (Slash Command Dispatcher + Streaming SSE Chat)
 // ---------------------------------------------------------------------------
-async function sendPrompt(prompt) {
-  if (!prompt || busy) return;
-  addMsg("user", prompt);
-  setBusy(true, "THINKING");
-  activeAbort = new AbortController();
 
-  let reply = null;
-  const toolCards = new Map();
+async function submitInput(rawText) {
+  const prompt = String(rawText || "").trim();
+  if (!prompt || activeAbort) return;
+
+  hideSlashMenu();
+
+  if (prompt.startsWith("/")) {
+    try {
+      setRunIndicator("WAKING_DO", prompt.split(/\s+/)[0]);
+      const res = await apiJson("/api/command", {
+        method: "POST",
+        body: JSON.stringify({ input: prompt }),
+      });
+      setRunIndicator("IDLE");
+
+      if (res.handled && res.kind === "reply") {
+        appendSlashReply(prompt, res.title || "COMMAND", res.text || "");
+        if (res.action?.type === "switch_agent" && res.action.value) {
+          await switchAgentShard(res.action.value);
+        } else if (res.action?.type === "navigate" && res.action.value) {
+          navigate(res.action.value);
+        } else if (res.action?.type === "refresh_messages") {
+          await Promise.all([refreshMessages(), refreshStatus()]);
+        } else if (res.action?.type === "refresh_status") {
+          await refreshStatus();
+        }
+        return;
+      }
+
+      if (res.handled && res.kind === "expand_prompt") {
+        appendUserMessage(`${prompt}\n→ ${res.prompt}`);
+        await runStreamingChat(res.prompt);
+        return;
+      }
+    } catch (err) {
+      setRunIndicator("IDLE");
+      appendErrorMessage(err.message);
+      return;
+    }
+  }
+
+  appendUserMessage(prompt);
+  await runStreamingChat(prompt);
+}
+
+async function runStreamingChat(prompt) {
+  const turn = createAssistantTurnNode();
+  const toolLines = new Map();
+  let accText = "";
+  let accThinking = "";
+
+  const ac = new AbortController();
+  activeAbort = ac;
+  $("sendBtn").disabled = true;
+  $("stopBtn").hidden = false;
+  setRunIndicator("WAKING_DO", "streaming");
+
   try {
     const resp = await fetch("/api/chat", {
       method: "POST",
+      credentials: "same-origin",
       headers: apiHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ prompt }),
-      signal: activeAbort.signal,
+      signal: ac.signal,
     });
+
     if (resp.status === 401) {
-      $("authDialog").showModal();
-      throw new Error("Unauthorized");
+      openAuthModal();
+      throw new Error("Unauthorized — enter operator access key");
     }
     if (!resp.ok) {
       const errData = await resp.json().catch(() => ({}));
@@ -456,202 +1042,665 @@ async function sendPrompt(prompt) {
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
-    let buf = "";
+    let buffer = "";
     let currentEvent = "message";
 
     while (true) {
-      const { done, value } = await reader.read();
+      const { value, done } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() || "";
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
       for (const rawLine of lines) {
         const line = rawLine.replace(/\r$/, "");
         if (line.startsWith("event:")) {
           currentEvent = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
-          const payload = JSON.parse(line.slice(5).trim());
-          if (currentEvent === "thinking_delta") {
-            if (!reply) reply = addMsg("assistant");
-            reply.appendThinking(payload.text || "");
+          const payloadStr = line.slice(5).trim();
+          if (!payloadStr) continue;
+          let payload;
+          try {
+            payload = JSON.parse(payloadStr);
+          } catch {
+            continue;
+          }
+          if (currentEvent === "meta") {
+            turn.modelMeta.textContent = `${payload.provider || ""} / ${payload.model || ""}`;
+            setRunIndicator("THINKING", payload.model || "");
+          } else if (currentEvent === "thinking_delta") {
+            accThinking += payload.text || "";
+            turn.thinkingBox.hidden = false;
+            turn.thinkPre.textContent = accThinking;
           } else if (currentEvent === "text_delta") {
-            setBusy(true, "STREAMING");
-            if (!reply) reply = addMsg("assistant");
-            reply.appendText(payload.text || "");
+            accText += payload.text || "";
+            renderMarkdown(turn.body, accText);
+            scrollToBottom();
           } else if (currentEvent === "tool_start") {
-            setBusy(true, `TOOL: ${payload.name}`);
-            toolCards.set(payload.id, addToolCard(payload.name, payload.arguments, Boolean(payload.is_mcp)));
+            setRunIndicator("TOOL_CALL", payload.name || "");
+            const tl = createToolLogLine(payload.name || "tool", payload.arguments, Boolean(payload.is_mcp));
+            toolLines.set(payload.id, tl);
+            turn.toolStack.appendChild(tl.details);
+            scrollToBottom();
           } else if (currentEvent === "tool_end") {
-            toolCards.get(payload.id)?.finish(payload);
-          } else if (currentEvent === "error") {
-            addMsg("error", payload.error || "Unknown error");
+            const tl = toolLines.get(payload.id);
+            if (tl) {
+              tl.details.classList.remove("running");
+              if (payload.is_error) tl.details.classList.add("err");
+              const parts = [];
+              if (payload.duration_ms) parts.push(`${payload.duration_ms}ms`);
+              if (payload.indexed && payload.bytes_saved) parts.push(`BM25 -${formatBytes(payload.bytes_saved)}`);
+              parts.push(payload.is_error ? "error" : "ok");
+              tl.meta.textContent = parts.join(" · ");
+              tl.outPre.textContent = payload.output || "(empty)";
+            }
+            setRunIndicator("THINKING", statusCache?.config?.model || "");
           } else if (currentEvent === "done") {
-            reply?.finish();
+            if (payload.text) renderMarkdown(turn.body, payload.text);
+          } else if (currentEvent === "error") {
+            appendErrorMessage(payload.error || "Unknown stream error");
           }
         }
       }
     }
-    reply?.finish();
-    setBusy(false, "IDLE");
-    await Promise.all([refreshStatus(), refreshMemories(), refreshSchedules()]);
   } catch (err) {
-    reply?.finish();
-    addMsg("error", activeAbort?.signal.aborted ? "Aborted." : err.message || String(err));
-    setBusy(false, "ERROR");
+    if (err.name === "AbortError") {
+      toast("Generation aborted");
+    } else {
+      turn.el.remove();
+      appendErrorMessage(err.message);
+    }
   } finally {
     activeAbort = null;
+    $("sendBtn").disabled = false;
+    $("stopBtn").hidden = true;
+    setRunIndicator("IDLE");
+    await refreshStatus();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Wire Up Controls
+// Slash Command Autocomplete Popover
 // ---------------------------------------------------------------------------
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.onclick = () => {
-    const name = btn.dataset.tab;
-    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    ["memory", "alarms", "mcp", "config"].forEach((k) => {
-      $(`tab-${k}`).hidden = k !== name;
+
+function hideSlashMenu() {
+  $("slashMenu").hidden = true;
+  slashMatches = [];
+  slashIndex = 0;
+}
+
+function updateSlashMenu() {
+  const val = $("promptInput").value;
+  if (!val.startsWith("/") || val.includes("\n") || val.includes(" ")) {
+    hideSlashMenu();
+    return;
+  }
+  const needle = val.slice(1).toLowerCase();
+  const score = (c) => {
+    if (!needle) return 0;
+    if (c.name === needle) return 0;
+    if (c.name.startsWith(needle)) return 1;
+    if (c.name.includes(needle)) return 2;
+    if (c.description.toLowerCase().includes(needle)) return 3;
+    return 99;
+  };
+  slashMatches = slashCommands
+    .map((c) => ({ c, s: score(c) }))
+    .filter((x) => x.s < 99)
+    .sort((a, b) => a.s - b.s)
+    .map((x) => x.c);
+  if (slashMatches.length === 0) {
+    hideSlashMenu();
+    return;
+  }
+  slashIndex = 0;
+  renderSlashMenu();
+}
+
+function renderSlashMenu() {
+  const menu = $("slashMenu");
+  menu.textContent = "";
+  slashMatches.slice(0, 10).forEach((cmd, idx) => {
+    const row = document.createElement("div");
+    row.className = `slash-item${idx === slashIndex ? " active" : ""}`;
+    row.setAttribute("role", "option");
+    const u = document.createElement("span");
+    u.className = "slash-usage";
+    u.textContent = cmd.usage;
+    const d = document.createElement("span");
+    d.className = "slash-desc";
+    d.textContent = cmd.description;
+    row.append(u, d);
+    row.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      pickSlashMatch(cmd);
     });
-  };
-});
+    menu.appendChild(row);
+  });
+  menu.hidden = false;
+}
 
-$("chatForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const text = $("promptInput").value.trim();
-  if (!text || busy) return;
-  $("promptInput").value = "";
-  await sendPrompt(text);
-};
+function pickSlashMatch(cmd) {
+  const input = $("promptInput");
+  const needsArgs = cmd.usage.includes("<") || cmd.usage.includes("[");
+  input.value = needsArgs ? `/${cmd.name} ` : `/${cmd.name}`;
+  hideSlashMenu();
+  input.focus();
+  autoResizeTextarea();
+}
 
-$("promptInput").onkeydown = (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    $("chatForm").requestSubmit();
+function autoResizeTextarea() {
+  const ta = $("promptInput");
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
+}
+
+// ---------------------------------------------------------------------------
+// Global ⌘K Command Palette
+// ---------------------------------------------------------------------------
+
+function buildPaletteCatalog(query) {
+  const q = query.trim().toLowerCase();
+  const items = [];
+
+  // Route & Admin jumps
+  items.push(
+    { title: "Go to Chat (/)", sub: "Minimal neural link stream", cat: "nav", run: () => navigate("/") },
+    { title: "Admin: Soul / Prompt", sub: "Switch Blackwall persona & rollback revisions", cat: "admin", run: () => navigate("/admin", "soul") },
+    { title: "Admin: Models & Keys", sub: "Configure LLM provider, endpoint & thinking effort", cat: "admin", run: () => navigate("/admin", "models") },
+    { title: "Admin: Alarms / Cron", sub: "Schedule & manually trigger DO alarms", cat: "admin", run: () => navigate("/admin", "alarms") },
+    { title: "Admin: Storage Inspector", sub: "Browse SQLite memories & activity telemetry", cat: "admin", run: () => navigate("/admin", "storage") },
+    { title: "Admin: MCP Links", sub: "Mount local/cloud Streamable HTTP MCP rigs", cat: "admin", run: () => navigate("/admin", "mcp") },
+  );
+
+  // Known DO shards
+  for (const shard of loadKnownShards()) {
+    items.push({
+      title: `Switch DO Shard → ${shard}`,
+      sub: shard === activeAgentId ? "Currently active Durable Object" : "Isolated SQLite vault & session",
+      cat: "shard",
+      run: () => void switchAgentShard(shard),
+    });
   }
-};
 
-$("stopBtn").onclick = () => activeAbort?.abort();
-
-$("rewindBtn").onclick = async () => {
-  if (busy) return;
-  const r = await apiJson("/api/rewind", { method: "POST", body: JSON.stringify({ turns: 1 }) });
-  addMsg("system", `Rewound ${r.removed_turns} turn(s).`);
-  await Promise.all([refreshMessages(), refreshStatus()]);
-};
-
-$("resetBtn").onclick = async () => {
-  if (busy) return;
-  await apiJson("/api/reset", { method: "POST" });
-  showWelcome();
-  await refreshStatus();
-};
-
-$("compactBtn").onclick = async () => {
-  if (busy) return;
-  setBusy(true, "COMPACTING");
-  try {
-    const r = await apiJson("/api/compact", { method: "POST", body: JSON.stringify({}) });
-    addMsg("system", r.compacted ? `Compacted (${r.before_messages} → ${r.after_messages} msgs).` : "No compaction needed.");
-    await refreshStatus();
-  } catch (err) {
-    addMsg("error", err.message);
-  } finally {
-    setBusy(false, "IDLE");
+  // Dynamic custom DO shard creation if user types a valid slug
+  const cleanSlug = q.replace(/^agent\s+/, "").trim();
+  if (cleanSlug && /^[a-z0-9][a-z0-9_-]{1,31}$/.test(cleanSlug) && !loadKnownShards().includes(cleanSlug)) {
+    items.unshift({
+      title: `Spawn / Switch DO Shard → ${cleanSlug}`,
+      sub: `Create or connect isolated Durable Object "${cleanSlug}"`,
+      cat: "shard",
+      run: () => void switchAgentShard(cleanSlug),
+    });
   }
-};
 
-$("memSearchBtn").onclick = () => refreshMemories($("memSearch").value.trim());
-$("memSearch").onkeydown = (e) => {
-  if (e.key === "Enter") { e.preventDefault(); refreshMemories($("memSearch").value.trim()); }
-};
+  // Soul quick switch
+  for (const preset of ["blackwall", "minimal", "watchdog"]) {
+    items.push({
+      title: `/soul ${preset}`,
+      sub: `Switch active persona preset to ${preset.toUpperCase()}`,
+      cat: "soul",
+      run: () => {
+        navigate("/");
+        void submitInput(`/soul ${preset}`);
+      },
+    });
+  }
 
-$("memForm").onsubmit = async (e) => {
-  e.preventDefault();
-  await apiJson("/api/memories", {
-    method: "POST",
-    body: JSON.stringify({
-      title: $("memTitle").value.trim(),
-      content: $("memContent").value.trim(),
-      tags: $("memTags").value.trim(),
-    }),
+  // Slash commands
+  for (const cmd of slashCommands) {
+    items.push({
+      title: cmd.usage,
+      sub: cmd.description,
+      cat: "slash",
+      run: () => {
+        navigate("/");
+        const needsArgs = cmd.usage.includes("<");
+        if (needsArgs) {
+          $("promptInput").value = `/${cmd.name} `;
+          $("promptInput").focus();
+        } else {
+          void submitInput(`/${cmd.name}`);
+        }
+      },
+    });
+  }
+
+  items.push({
+    title: "Preview Blackwall Access Gate",
+    sub: "Inspect the unauthenticated containment screen (/?blackwall=1)",
+    cat: "gate",
+    run: () => {
+      location.href = "/?blackwall=1";
+    },
   });
-  $("memTitle").value = "";
-  $("memContent").value = "";
-  $("memTags").value = "";
-  await Promise.all([refreshMemories(), refreshStatus()]);
-};
 
-$("alarmForm").onsubmit = async (e) => {
-  e.preventDefault();
-  await apiJson("/api/schedules", {
-    method: "POST",
-    body: JSON.stringify({
-      name: $("alarmName").value.trim(),
-      prompt: $("alarmPrompt").value.trim(),
-      delay_seconds: Number($("alarmDelay").value) || 300,
-      interval_sec: Number($("alarmInterval").value) || 0,
-    }),
+  if (!q) return items.slice(0, 18);
+  return items.filter((it) => it.title.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q) || it.cat.includes(q)).slice(0, 18);
+}
+
+function openPalette() {
+  $("paletteModal").hidden = false;
+  $("paletteInput").value = "";
+  paletteIndex = 0;
+  renderPalette();
+  $("paletteInput").focus();
+}
+
+function closePalette() {
+  $("paletteModal").hidden = true;
+}
+
+function renderPalette() {
+  paletteItems = buildPaletteCatalog($("paletteInput").value);
+  paletteIndex = Math.min(paletteIndex, Math.max(0, paletteItems.length - 1));
+  const list = $("paletteList");
+  list.textContent = "";
+  if (paletteItems.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.style.padding = "12px";
+    empty.textContent = "No matching commands.";
+    list.appendChild(empty);
+    return;
+  }
+  paletteItems.forEach((it, idx) => {
+    const row = document.createElement("div");
+    row.className = `pal-item${idx === paletteIndex ? " active" : ""}`;
+    const left = document.createElement("div");
+    left.className = "pal-left";
+    const t = document.createElement("span");
+    t.className = "pal-title";
+    t.textContent = it.title;
+    const s = document.createElement("span");
+    s.className = "pal-sub";
+    s.textContent = it.sub;
+    left.append(t, s);
+    const cat = document.createElement("span");
+    cat.className = "pal-cat";
+    cat.textContent = it.cat;
+    row.append(left, cat);
+    row.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      closePalette();
+      it.run();
+    });
+    list.appendChild(row);
   });
-  $("alarmName").value = "";
-  $("alarmPrompt").value = "";
-  await Promise.all([refreshSchedules(), refreshStatus()]);
-};
+}
 
-$("mcpForm").onsubmit = async (e) => {
-  e.preventDefault();
-  await apiJson("/api/mcp-servers", {
-    method: "POST",
-    body: JSON.stringify({
-      name: $("mcpName").value.trim(),
-      url: $("mcpUrl").value.trim(),
-      token: $("mcpToken").value.trim(),
-      enabled: true,
-    }),
-  });
-  $("mcpName").value = "";
-  $("mcpUrl").value = "";
-  $("mcpToken").value = "";
-  await Promise.all([refreshMcpServers(), refreshStatus()]);
-};
+// ---------------------------------------------------------------------------
+// Auth Modal (Cookie + Optional Bearer)
+// ---------------------------------------------------------------------------
 
-$("cfgForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const patch = {
-    provider: $("cfgProvider").value,
-    endpoint: $("cfgEndpoint").value.trim(),
-    model: $("cfgModel").value.trim(),
-    thinking_level: $("cfgThinking").value,
-    context_mode: $("cfgContext").value,
-    system_prompt: $("cfgSystem").value,
-    telegram_chat_id: $("cfgTelegramChat").value.trim(),
-  };
-  const key = $("cfgKey").value.trim();
-  if (key) patch.api_key = key;
-  await apiJson("/api/config", { method: "POST", body: JSON.stringify(patch) });
-  $("cfgKey").value = "";
-  $("cfgStatus").textContent = "Saved to Durable Object SQLite ✓";
-  await refreshStatus();
-};
-
-$("authBtn").onclick = () => {
+function openAuthModal() {
   $("authTokenInput").value = authToken;
-  $("authDialog").showModal();
-};
-$("authCancelBtn").onclick = () => $("authDialog").close();
-$("authForm").onsubmit = async (e) => {
-  e.preventDefault();
-  authToken = $("authTokenInput").value.trim();
-  if (authToken) sessionStorage.setItem("erebus_token", authToken);
-  else sessionStorage.removeItem("erebus_token");
-  $("authDialog").close();
-  await refreshAll().catch((err) => addMsg("error", err.message));
-};
+  $("authModal").hidden = false;
+  $("authTokenInput").focus();
+}
 
+function closeAuthModal() {
+  $("authModal").hidden = true;
+}
+
+// ---------------------------------------------------------------------------
+// Event Wiring
+// ---------------------------------------------------------------------------
+
+function wireEvents() {
+  // Navigation
+  $("brandLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    navigate("/");
+  });
+  $("navChat").addEventListener("click", (e) => {
+    e.preventDefault();
+    navigate("/");
+  });
+  $("navAdmin").addEventListener("click", (e) => {
+    e.preventDefault();
+    navigate("/admin");
+  });
+  window.addEventListener("popstate", () => {
+    activeRoute = location.pathname.startsWith("/admin") ? "/admin" : "/";
+    if (location.hash) activeAdminTab = location.hash.slice(1);
+    applyRouteView();
+  });
+
+  // Admin sub-tabs
+  document.querySelectorAll(".admin-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeAdminTab = btn.dataset.adminTab;
+      history.replaceState(null, "", `/admin#${activeAdminTab}`);
+      selectAdminTab(activeAdminTab);
+    });
+  });
+
+  // Palette triggers & global ⌘K
+  $("paletteBtn").addEventListener("click", openPalette);
+  $("agentChip").addEventListener("click", openPalette);
+  $("paletteModal").addEventListener("click", (e) => {
+    if (e.target === $("paletteModal")) closePalette();
+  });
+  $("paletteInput").addEventListener("input", () => {
+    paletteIndex = 0;
+    renderPalette();
+  });
+  $("paletteInput").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePalette();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (paletteItems.length) {
+        paletteIndex = (paletteIndex + 1) % paletteItems.length;
+        renderPalette();
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (paletteItems.length) {
+        paletteIndex = (paletteIndex - 1 + paletteItems.length) % paletteItems.length;
+        renderPalette();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const item = paletteItems[paletteIndex];
+      if (item) {
+        closePalette();
+        item.run();
+      }
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if ($("paletteModal").hidden) openPalette();
+      else closePalette();
+    } else if (e.key === "Escape" && !$("authModal").hidden) {
+      closeAuthModal();
+    }
+  });
+
+  // Composer & Slash Autocomplete
+  const promptInput = $("promptInput");
+  promptInput.addEventListener("input", () => {
+    autoResizeTextarea();
+    updateSlashMenu();
+  });
+
+  promptInput.addEventListener("keydown", (e) => {
+    const menuOpen = !$("slashMenu").hidden && slashMatches.length > 0;
+    if (menuOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        slashIndex = (slashIndex + 1) % Math.min(slashMatches.length, 10);
+        renderSlashMenu();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const len = Math.min(slashMatches.length, 10);
+        slashIndex = (slashIndex - 1 + len) % len;
+        renderSlashMenu();
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        pickSlashMatch(slashMatches[slashIndex]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        hideSlashMenu();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const typed = promptInput.value.trim().toLowerCase();
+        const exactCmd = slashCommands.find((c) => `/${c.name}` === typed);
+        if (!exactCmd) {
+          const picked = slashMatches[slashIndex];
+          if (picked && (picked.usage.includes("<") || picked.usage.includes("["))) {
+            e.preventDefault();
+            pickSlashMatch(picked);
+            return;
+          }
+        }
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chatForm").requestSubmit();
+    }
+  });
+
+  $("chatForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = promptInput.value.trim();
+    if (!val) return;
+    promptInput.value = "";
+    autoResizeTextarea();
+    await submitInput(val);
+  });
+
+  $("stopBtn").addEventListener("click", () => {
+    if (activeAbort) activeAbort.abort();
+  });
+
+  // Admin: Soul & Custom Commands
+  $("soulForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiJson("/api/config", {
+        method: "POST",
+        body: JSON.stringify({ system_prompt: $("soulPromptInput").value }),
+      });
+      $("soulSaveMsg").textContent = `Saved snapshot at ${fmtTime(Date.now())}`;
+      toast("Soul snapshot saved");
+      await Promise.all([refreshSoul(), refreshStatus()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("cmdForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiJson("/api/commands", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("cmdName").value.trim(),
+          description: $("cmdDesc").value.trim(),
+          template: $("cmdTemplate").value.trim(),
+        }),
+      });
+      $("cmdName").value = "";
+      $("cmdDesc").value = "";
+      $("cmdTemplate").value = "";
+      toast("Custom slash command saved");
+      await refreshCommands();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Admin: Models & Session
+  $("cfgForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const patch = {
+      provider: $("cfgProvider").value,
+      endpoint: $("cfgEndpoint").value.trim(),
+      model: $("cfgModel").value.trim(),
+      thinking_level: $("cfgThinking").value,
+      context_mode: $("cfgContext").value,
+      telegram_chat_id: $("cfgTgChat").value.trim(),
+    };
+    const keyVal = $("cfgApiKey").value.trim();
+    if (keyVal) patch.api_key = keyVal;
+    try {
+      await apiJson("/api/config", { method: "POST", body: JSON.stringify(patch) });
+      $("cfgApiKey").value = "";
+      toast("Model config saved in DO SQLite");
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("adminRewindBtn").addEventListener("click", async () => {
+    const res = await apiJson("/api/rewind", { method: "POST", body: JSON.stringify({ turns: 1 }) });
+    toast(`Rewound ${res.removed_turns} turn(s)`);
+    await Promise.all([refreshMessages(), refreshStatus()]);
+  });
+
+  $("adminCompactBtn").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/compact", { method: "POST", body: JSON.stringify({}) });
+      toast(res.compacted ? `Compacted ${res.before_messages} → ${res.after_messages}` : "Compaction not needed");
+      await Promise.all([refreshMessages(), refreshStatus()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("adminResetBtn").addEventListener("click", async () => {
+    await apiJson("/api/reset", { method: "POST" });
+    toast("Thread cleared (memories preserved)");
+    await Promise.all([refreshMessages(), refreshStatus()]);
+  });
+
+  // Admin: Alarms
+  $("alarmForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiJson("/api/schedules", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("alarmName").value.trim(),
+          prompt: $("alarmPrompt").value.trim(),
+          delay_seconds: Number($("alarmDelay").value) || 300,
+          interval_sec: Number($("alarmInterval").value) || 0,
+        }),
+      });
+      $("alarmName").value = "";
+      $("alarmPrompt").value = "";
+      toast("Alarm armed in Durable Object");
+      await Promise.all([refreshAlarms(), refreshStatus()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Admin: Storage Inspector
+  $("memForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiJson("/api/memories", {
+        method: "POST",
+        body: JSON.stringify({
+          title: $("memTitle").value.trim(),
+          content: $("memContent").value.trim(),
+          tags: $("memTags").value.trim(),
+        }),
+      });
+      $("memTitle").value = "";
+      $("memContent").value = "";
+      $("memTags").value = "";
+      toast("Memory saved to SQLite");
+      await Promise.all([refreshMemories(), refreshStatus()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("memSearchBtn").addEventListener("click", () => void refreshMemories($("memSearch").value.trim()));
+  $("memSearch").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void refreshMemories($("memSearch").value.trim());
+    }
+  });
+  $("refreshActivityBtn").addEventListener("click", () => void refreshActivity());
+
+  // Admin: MCP Links
+  $("mcpForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiJson("/api/mcp-servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("mcpName").value.trim(),
+          url: $("mcpUrl").value.trim(),
+          token: $("mcpToken").value.trim(),
+          enabled: true,
+        }),
+      });
+      $("mcpName").value = "";
+      $("mcpUrl").value = "";
+      $("mcpToken").value = "";
+      toast("MCP rig mounted");
+      await Promise.all([refreshMcp(), refreshStatus()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Auth Modal
+  $("authActionBtn").addEventListener("click", openAuthModal);
+  $("authCancelBtn").addEventListener("click", closeAuthModal);
+  $("authModal").addEventListener("click", (e) => {
+    if (e.target === $("authModal")) closeAuthModal();
+  });
+  $("authForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const tok = $("authTokenInput").value.trim();
+    try {
+      const res = await fetch("/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tok }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || "Invalid access key");
+      }
+      authToken = tok;
+      if (tok) localStorage.setItem(STORAGE_TOKEN_KEY, tok);
+      else localStorage.removeItem(STORAGE_TOKEN_KEY);
+      closeAuthModal();
+      toast("Operator session unlocked");
+      connectWebSocket();
+      await Promise.all([refreshStatus(), refreshMessages(), refreshCommands()]);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("authLogoutBtn").addEventListener("click", async () => {
+    await fetch("/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+    authToken = "";
+    localStorage.removeItem(STORAGE_TOKEN_KEY);
+    closeAuthModal();
+    toast("Signed out");
+    location.reload();
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Boot
-refreshAll().catch((err) => {
-  $("healthDot").className = "dot err";
-  $("statWasm").textContent = "locked / error";
-  showWelcome();
-  addMsg("error", err.message);
-});
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  if (location.pathname.startsWith("/admin")) {
+    activeRoute = "/admin";
+    if (location.hash) activeAdminTab = location.hash.slice(1);
+  }
+  wireEvents();
+  applyRouteView();
+  connectWebSocket();
+  await Promise.all([refreshStatus(), refreshMessages(), refreshCommands()]);
+  if (activeRoute === "/admin") selectAdminTab(activeAdminTab);
+}
+
+void boot();

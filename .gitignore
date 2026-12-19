@@ -3,6 +3,8 @@ dist/
 .cloudflare/
 .wrangler/
 .dev.vars
+.secrets
+.secrets.*
 src/vendor/zpi-core.wasm
 src/vendor/zpi-core.mjs
 src/vendor/zpi-core.d.mts

@@ -2,8 +2,11 @@ import type { ErebusAgent } from "./agent-do.ts";
 
 export interface Env {
   EREBUS_AGENT: DurableObjectNamespace<ErebusAgent>;
-  /** Optional static Bearer token protecting PWA API & /mcp in production. */
+  ASSETS?: Fetcher;
+  /** Optional static Bearer token protecting PWA, /admin, /api/*, /api/ws, and /mcp in production. */
   EREBUS_TOKEN?: string;
+  /** Optional: set to "true" when behind Cloudflare Access Zero Trust to trust Cf-Access-Jwt-Assertion. */
+  CF_ACCESS_TRUST_HEADER?: string;
   /** Default agent DO instance name (single-owner deployment defaults to "primary"). */
   EREBUS_AGENT_ID?: string;
   /** Optional default LLM settings seeded on first boot (can be overridden in DO SQLite). */
@@ -17,11 +20,16 @@ export interface Env {
   TELEGRAM_ALLOWED_CHAT_ID?: string;
 }
 
+export type SoulPresetId = "blackwall" | "minimal" | "watchdog" | "custom";
+
+export type AgentRunState = "IDLE" | "WAKING_DO" | "THINKING" | "TOOL_CALL";
+
 export interface AgentConfig {
   provider: "openai" | "openai-responses" | "anthropic" | "gemini";
   endpoint: string;
   model: string;
   api_key: string;
+  soul_preset: SoulPresetId;
   system_prompt: string;
   thinking_level: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   context_mode: "off" | "auto" | "on";
@@ -32,6 +40,58 @@ export interface PublicAgentConfig extends Omit<AgentConfig, "api_key"> {
   has_api_key: boolean;
   api_key_hint: string;
 }
+
+export type SoulPresetInfo = {
+  id: Exclude<SoulPresetId, "custom">;
+  label: string;
+  tagline: string;
+  prompt: string;
+};
+
+export type SoulRevisionRow = {
+  id: number;
+  preset: string;
+  prompt: string;
+  note: string;
+  created_at: number;
+};
+
+export type CustomCommandRow = {
+  name: string;
+  description: string;
+  template: string;
+  created_at: number;
+};
+
+export type SlashCommandInfo = {
+  name: string;
+  usage: string;
+  description: string;
+  category: "session" | "memory" | "alarms" | "rig" | "persona" | "custom";
+};
+
+export type SlashCommandAction = {
+  type: "switch_agent" | "navigate" | "refresh_messages" | "refresh_status";
+  value?: string;
+};
+
+export type SlashCommandResult =
+  | {
+      handled: true;
+      kind: "reply";
+      title: string;
+      text: string;
+      action?: SlashCommandAction;
+    }
+  | {
+      handled: true;
+      kind: "expand_prompt";
+      command: string;
+      prompt: string;
+    }
+  | {
+      handled: false;
+    };
 
 export type MemoryRow = {
   id: number;
@@ -101,13 +161,18 @@ export type SessionStatsSummary = {
 
 export type AgentStatus = {
   agent: string;
+  agent_id: string;
   wasm: { version: string; target: string };
   busy: boolean;
+  state: AgentRunState;
+  ws_clients: number;
   config: PublicAgentConfig;
   counts: {
     memories: number;
     active_schedules: number;
     enabled_mcp_servers: number;
+    custom_commands: number;
+    soul_revisions: number;
   };
   next_alarm_at: number | null;
   stats: SessionStatsSummary | null;

@@ -1,8 +1,12 @@
 import { ErebusAgent } from "./agent-do.ts";
+import { renderBlackwallGate } from "./blackwall.ts";
+import { sanitizeAgentSlug } from "./slash-defs.ts";
 import { sendTelegramChatAction, sendTelegramMessage } from "./telegram.ts";
 import type { AgentConfig, Env } from "./types.ts";
 
 export { ErebusAgent };
+
+const SESSION_COOKIE = "erebus_session";
 
 function constantTimeEql(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -11,27 +15,84 @@ function constantTimeEql(a: string, b: string): boolean {
   return diff === 0;
 }
 
+function readCookie(request: Request, name: string): string {
+  const header = request.headers.get("cookie") || "";
+  if (!header) return "";
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return "";
+}
+
 function isAuthorized(request: Request, env: Env): boolean {
   const expected = env.EREBUS_TOKEN?.trim();
   if (!expected) return true; // Local dev convenience when EREBUS_TOKEN secret is unset.
+
+  // Optional Cloudflare Access Zero Trust passthrough when explicitly opted-in.
+  if (env.CF_ACCESS_TRUST_HEADER === "true" && request.headers.get("cf-access-jwt-assertion")) {
+    return true;
+  }
+
   const auth = request.headers.get("authorization") || "";
-  return constantTimeEql(auth, `Bearer ${expected}`);
+  if (auth && constantTimeEql(auth, `Bearer ${expected}`)) return true;
+
+  const cookieTok = readCookie(request, SESSION_COOKIE);
+  if (cookieTok && constantTimeEql(cookieTok, expected)) return true;
+
+  return false;
 }
 
-function getAgentStub(env: Env): DurableObjectStub<ErebusAgent> {
-  const id = (env.EREBUS_AGENT_ID || "primary").trim() || "primary";
-  return env.EREBUS_AGENT.getByName(id);
+function resolveAgentId(request: Request, env: Env): string {
+  const url = new URL(request.url);
+  const raw = url.searchParams.get("agent") || request.headers.get("x-erebus-agent") || "";
+  const fallback = sanitizeAgentSlug(env.EREBUS_AGENT_ID, "primary");
+  return sanitizeAgentSlug(raw, fallback);
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function getEdgeMeta(request: Request): { colo: string; country: string } {
+  const cf = (request as Request & { cf?: { colo?: string; country?: string } }).cf;
+  return {
+    colo: cf?.colo || "LOCAL",
+    country: cf?.country || "",
+  };
+}
+
+function getAgentStub(env: Env, agentId: string): DurableObjectStub<ErebusAgent> {
+  return env.EREBUS_AGENT.getByName(agentId);
+}
+
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      ...(extraHeaders || {}),
     },
   });
+}
+
+function makeSessionCookie(request: Request, value: string, maxAgeSec: number): string {
+  const isHttps = new URL(request.url).protocol === "https:";
+  const attrs = [
+    `${SESSION_COOKIE}=${encodeURIComponent(value)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Strict",
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttps) attrs.push("Secure");
+  return attrs.join("; ");
 }
 
 async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -71,84 +132,33 @@ async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionC
 
   const botToken = env.TELEGRAM_BOT_TOKEN;
   const replyTo = msg?.message_id;
-  const stub = getAgentStub(env);
+  const agentId = sanitizeAgentSlug(env.EREBUS_AGENT_ID, "primary");
+  const stub = getAgentStub(env, agentId);
 
   ctx.waitUntil(
     (async () => {
       try {
-        // Remember this chat ID for autonomous alarm notifications if not yet saved.
+        await stub.setAgentIdentity(agentId);
         const st = await stub.getStatus();
         if (!st.config.telegram_chat_id) {
           await stub.updateConfig({ telegram_chat_id: String(chatId) });
         }
 
-        if (text === "/start" || text === "/help") {
-          await sendTelegramMessage(
-            botToken,
-            chatId,
-            "EREBUS online (zpi-core.wasm on Cloudflare Durable Objects).\n\nCommands:\n/status — kernel & telemetry\n/memory — list long-term memories\n/schedules — list autonomous alarms\n/rewind — undo last turn\n/compact — compact conversation context\n/reset — start a fresh thread (keeps memories)",
-            { replyToMessageId: replyTo },
-          );
-          return;
-        }
-        if (text === "/status") {
-          await sendTelegramMessage(
-            botToken,
-            chatId,
-            `EREBUS · zpi-core.wasm ${st.wasm.version}\nModel: ${st.config.provider} / ${st.config.model}\nMemories: ${st.counts.memories} · Alarms: ${st.counts.active_schedules} · MCPs: ${st.counts.enabled_mcp_servers}`,
-            { replyToMessageId: replyTo },
-          );
-          return;
-        }
-        if (text === "/memory") {
-          const mems = await stub.listMemories(15);
-          const out =
-            mems.length === 0
-              ? "No long-term memories saved yet."
-              : mems.map((m) => `#${m.id} ${m.title}: ${m.content}`).join("\n\n");
-          await sendTelegramMessage(botToken, chatId, out, { replyToMessageId: replyTo });
-          return;
-        }
-        if (text === "/schedules") {
-          const scheds = await stub.listSchedules();
-          const out =
-            scheds.length === 0
-              ? "No active schedules."
-              : scheds
-                  .map(
-                    (s) =>
-                      `#${s.id} [${s.enabled ? "ACTIVE" : "DONE"}] ${s.name} · ${new Date(s.run_at).toISOString()}`,
-                  )
-                  .join("\n");
-          await sendTelegramMessage(botToken, chatId, out, { replyToMessageId: replyTo });
-          return;
-        }
-        if (text === "/reset") {
-          await stub.resetSession();
-          await sendTelegramMessage(botToken, chatId, "Session cleared. Long-term memories remain intact.", {
-            replyToMessageId: replyTo,
-          });
-          return;
-        }
-        if (text === "/rewind") {
-          const rw = await stub.rewind(1);
-          await sendTelegramMessage(botToken, chatId, `Rewound ${rw.removed_turns} turn(s).`, {
-            replyToMessageId: replyTo,
-          });
-          return;
-        }
-        if (text === "/compact") {
-          await sendTelegramChatAction(botToken, chatId, "typing");
-          const c = await stub.compactSession();
-          await sendTelegramMessage(
-            botToken,
-            chatId,
-            c.compacted
-              ? `Compacted context (${c.before_messages} → ${c.after_messages} messages).`
-              : "Context did not need compaction.",
-            { replyToMessageId: replyTo },
-          );
-          return;
+        // Unified DO slash command engine shared with Web PWA
+        if (text.startsWith("/")) {
+          const cmdRes = await stub.executeSlashCommand(text);
+          if (cmdRes.handled && cmdRes.kind === "reply") {
+            await sendTelegramMessage(botToken, chatId, `[${cmdRes.title}]\n\n${cmdRes.text}`, {
+              replyToMessageId: replyTo,
+            });
+            return;
+          }
+          if (cmdRes.handled && cmdRes.kind === "expand_prompt") {
+            await sendTelegramChatAction(botToken, chatId, "typing");
+            const res = await stub.runPrompt(cmdRes.prompt, "telegram");
+            await sendTelegramMessage(botToken, chatId, res.text || "(empty reply)", { replyToMessageId: replyTo });
+            return;
+          }
         }
 
         await sendTelegramChatAction(botToken, chatId, "typing");
@@ -168,47 +178,137 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
+    const edge = getEdgeMeta(request);
 
+    // Health check (minimal non-sensitive telemetry)
     if (pathname === "/health" && request.method === "GET") {
-      const stub = getAgentStub(env);
+      const t0 = Date.now();
+      const agentId = resolveAgentId(request, env);
+      const stub = getAgentStub(env, agentId);
       const st = await stub.getStatus();
       return jsonResponse({
         ok: true,
         agent: "erebus",
+        agent_id: agentId,
         wasm: st.wasm,
+        edge: { ...edge, latency_ms: Math.max(1, Date.now() - t0) },
         auth_required: Boolean(env.EREBUS_TOKEN?.trim()),
       });
+    }
+
+    // Auth cookie endpoints for browser / Blackwall Gate & WebSocket sessions
+    if (pathname === "/auth/login" && request.method === "POST") {
+      const expected = env.EREBUS_TOKEN?.trim();
+      const body = (await request.json().catch(() => ({}))) as { token?: string };
+      const provided = String(body.token || "").trim();
+      if (!expected) {
+        return jsonResponse({ ok: true, mode: "local" });
+      }
+      if (!provided || !constantTimeEql(provided, expected)) {
+        return jsonResponse({ error: "[BLACKWALL] SIGNATURE REJECTED" }, 401);
+      }
+      return jsonResponse(
+        { ok: true },
+        200,
+        { "Set-Cookie": makeSessionCookie(request, provided, 60 * 60 * 24 * 30) },
+      );
+    }
+
+    if (pathname === "/auth/logout" && request.method === "POST") {
+      return jsonResponse({ ok: true }, 200, { "Set-Cookie": makeSessionCookie(request, "", 0) });
     }
 
     if (pathname === "/telegram/webhook" && request.method === "POST") {
       return handleTelegramWebhook(request, env, ctx);
     }
 
-    // Inbound Streamable HTTP MCP endpoint (`/mcp`) — CORS preflight handled by ZpiMcpServer.
+    // Inbound Streamable HTTP MCP endpoint (`/mcp`)
     if (pathname === "/mcp") {
       if (request.method !== "OPTIONS" && !isAuthorized(request, env)) {
         return jsonResponse({ error: "Unauthorized: Bearer EREBUS_TOKEN required" }, 401);
       }
-      const stub = getAgentStub(env);
+      const agentId = resolveAgentId(request, env);
+      const stub = getAgentStub(env, agentId);
       const forwardUrl = new URL(request.url);
       forwardUrl.pathname = "/internal/mcp";
-      return stub.fetch(new Request(forwardUrl.toString(), request));
+      const headers = new Headers(request.headers);
+      headers.set("x-erebus-agent-id", agentId);
+      return stub.fetch(new Request(forwardUrl.toString(), { method: request.method, headers, body: request.body }));
     }
 
     // Protected Web PWA API (`/api/*`)
     if (pathname.startsWith("/api/")) {
       if (!isAuthorized(request, env)) {
-        return jsonResponse({ error: "Unauthorized: invalid or missing Bearer token" }, 401);
+        return jsonResponse({ error: "Unauthorized: invalid or missing access key" }, 401);
       }
-      const stub = getAgentStub(env);
+      const agentId = resolveAgentId(request, env);
+      const stub = getAgentStub(env, agentId);
+
+      // Hibernatable WebSocket endpoint (`/api/ws`)
+      if (pathname === "/api/ws" && request.method === "GET") {
+        const forwardUrl = new URL(request.url);
+        forwardUrl.pathname = "/internal/ws";
+        const headers = new Headers(request.headers);
+        headers.set("x-erebus-agent-id", agentId);
+        return stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers }));
+      }
+
       try {
+        await stub.setAgentIdentity(agentId);
+
         if (pathname === "/api/status" && request.method === "GET") {
+          const t0 = Date.now();
           const st = await stub.getStatus();
-          return jsonResponse({ ...st, auth_required: Boolean(env.EREBUS_TOKEN?.trim()) });
+          return jsonResponse({
+            ...st,
+            edge: { ...edge, latency_ms: Math.max(1, Date.now() - t0) },
+            auth_required: Boolean(env.EREBUS_TOKEN?.trim()),
+          });
         }
         if (pathname === "/api/config" && request.method === "POST") {
           const patch = (await request.json()) as Partial<AgentConfig>;
           return jsonResponse(await stub.updateConfig(patch));
+        }
+        if (pathname === "/api/soul" && request.method === "GET") {
+          const [presets, revisions, status] = await Promise.all([
+            stub.listSoulPresets(),
+            stub.listSoulRevisions(20),
+            stub.getStatus(),
+          ]);
+          return jsonResponse({
+            presets,
+            revisions,
+            current_preset: status.config.soul_preset,
+            current_prompt: status.config.system_prompt,
+          });
+        }
+        if (pathname === "/api/soul/rollback" && request.method === "POST") {
+          const body = (await request.json()) as { id?: number };
+          if (!body.id) return jsonResponse({ error: "id is required" }, 400);
+          return jsonResponse(await stub.rollbackSoulRevision(Number(body.id)));
+        }
+        if (pathname === "/api/commands" && request.method === "GET") {
+          const [commands, custom] = await Promise.all([stub.listSlashCommands(), stub.listCustomCommands()]);
+          return jsonResponse({ commands, custom });
+        }
+        if (pathname === "/api/commands" && request.method === "POST") {
+          const body = (await request.json()) as { name?: string; description?: string; template?: string };
+          if (!body.name?.trim() || !body.template?.trim()) {
+            return jsonResponse({ error: "name and template are required" }, 400);
+          }
+          return jsonResponse(
+            await stub.upsertCustomCommand({ name: body.name, description: body.description, template: body.template }),
+          );
+        }
+        if (pathname.startsWith("/api/commands/") && request.method === "DELETE") {
+          const name = decodeURIComponent(pathname.slice("/api/commands/".length));
+          return jsonResponse({ ok: await stub.deleteCustomCommand(name) });
+        }
+        if (pathname === "/api/command" && request.method === "POST") {
+          const body = (await request.json()) as { input?: string };
+          const input = String(body.input || "").trim();
+          if (!input) return jsonResponse({ error: "input is required" }, 400);
+          return jsonResponse(await stub.executeSlashCommand(input));
         }
         if (pathname === "/api/messages" && request.method === "GET") {
           const limit = Number(url.searchParams.get("limit")) || 80;
@@ -217,7 +317,9 @@ export default {
         if (pathname === "/api/chat" && request.method === "POST") {
           const forwardUrl = new URL(request.url);
           forwardUrl.pathname = "/internal/chat";
-          return stub.fetch(new Request(forwardUrl.toString(), request));
+          const headers = new Headers(request.headers);
+          headers.set("x-erebus-agent-id", agentId);
+          return stub.fetch(new Request(forwardUrl.toString(), { method: "POST", headers, body: request.body }));
         }
         if (pathname === "/api/rewind" && request.method === "POST") {
           const body = (await request.json().catch(() => ({}))) as { turns?: number };
@@ -272,6 +374,12 @@ export default {
           });
           return jsonResponse(row);
         }
+        if (pathname.startsWith("/api/schedules/") && pathname.endsWith("/run") && request.method === "POST") {
+          const idStr = pathname.slice("/api/schedules/".length, -"/run".length);
+          const id = Number(idStr);
+          if (!Number.isInteger(id) || id < 1) return jsonResponse({ error: "Invalid schedule id" }, 400);
+          return jsonResponse(await stub.runScheduleNow(id));
+        }
         if (pathname.startsWith("/api/schedules/") && request.method === "DELETE") {
           const id = Number(pathname.slice("/api/schedules/".length));
           return jsonResponse({ ok: await stub.deleteSchedule(id) });
@@ -308,6 +416,22 @@ export default {
         const msg = err instanceof Error ? err.message : String(err);
         return jsonResponse({ error: msg }, 400);
       }
+    }
+
+    // Blackwall Gate for HTML app routes (`/` and `/admin`)
+    const isAppRoute = pathname === "/" || pathname === "/admin" || pathname.startsWith("/admin/");
+    if (isAppRoute) {
+      const previewGate = url.searchParams.get("blackwall") === "1";
+      if (previewGate || !isAuthorized(request, env)) {
+        return renderBlackwallGate({ colo: edge.colo, preview: previewGate && isAuthorized(request, env) });
+      }
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+    }
+
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
     }
 
     return new Response("Not found", { status: 404 });

@@ -3,205 +3,412 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>EREBUS — Zero-VPS Autonomous Edge Agent</title>
+  <title>EREBUS</title>
   <meta name="theme-color" content="#09090b" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/src/web/style.css" />
 </head>
 <body>
-  <div class="bg-grid" aria-hidden="true"></div>
+  <!-- Ultra-slim tmux-style Status Bar -->
+  <header class="statusbar">
+    <div class="sb-left">
+      <a href="/" class="brand" id="brandLink">
+        <img src="/favicon.svg" alt="" width="16" height="16" />
+        <span>EREBUS</span>
+      </a>
+      <span class="sb-sep">/</span>
+      <button type="button" class="sb-chip" id="agentChip" title="Switch Durable Object shard (⌘K)">
+        <span class="sb-k">DO</span>
+        <span id="statAgentId">primary</span>
+      </button>
+      <span class="sb-state" id="stateWrap" title="Live Durable Object execution state">
+        <i class="dot" id="stateDot"></i>
+        <span id="stateText">IDLE</span>
+      </span>
+    </div>
 
-  <header class="topbar">
-    <div class="brand-wrap">
-      <img src="/favicon.svg" alt="Erebus" width="26" height="26" />
-      <span class="brand-name">EREBUS</span>
-      <span class="brand-tag">// EDGE DO · ZPI-CORE.WASM</span>
-    </div>
-    <div class="telemetry" id="telemetry">
-      <span class="pill"><i class="dot" id="healthDot"></i><span id="statWasm">booting…</span></span>
-      <span class="pill" id="statModel">—</span>
-      <span class="pill accent" id="statBm25">BM25 0 B</span>
-      <span class="pill" id="statCounts">0 mem · 0 alarms · 0 mcp</span>
-    </div>
-    <div class="top-actions">
-      <button type="button" class="btn-ghost" id="authBtn" title="Set Bearer Token">🔑 Auth</button>
+    <div class="sb-right">
+      <span class="sb-metric hide-sm" id="statEdge" title="Cloudflare Edge PoP & latency">POP:LOCAL</span>
+      <span class="sb-metric hide-md" id="statModel" title="Active LLM model">—</span>
+      <span class="sb-metric hide-md" id="statWasm" title="zpi-core.wasm kernel">wasm …</span>
+      <span class="sb-metric" id="statWs" title="Hibernatable WebSocket link">
+        <i class="dot sm" id="wsDot"></i><span>WS</span>
+      </span>
+      <nav class="sb-nav" aria-label="Primary">
+        <a href="/" class="nav-link active" id="navChat" data-route="/">Chat</a>
+        <a href="/admin" class="nav-link" id="navAdmin" data-route="/admin">Admin</a>
+      </nav>
+      <button type="button" class="kbd-btn" id="paletteBtn" title="Command Palette (⌘K)">⌘K</button>
     </div>
   </header>
 
-  <main class="shell">
-    <!-- Left: Live Chat Stream -->
-    <section class="panel chat-panel">
-      <div class="panel-head">
-        <div class="panel-title">
-          <span class="dot live" id="runDot"></span>
-          <span>NEURAL LINK</span>
-          <code class="badge" id="statusBadge">IDLE</code>
-        </div>
-        <div class="panel-actions">
-          <button type="button" class="mini-btn" id="rewindBtn" title="Undo last turn">↺ Rewind</button>
-          <button type="button" class="mini-btn" id="compactBtn" title="Compact conversation context">🗜 Compact</button>
-          <button type="button" class="mini-btn danger" id="resetBtn" title="Clear thread (keeps SQLite memories)">New Thread</button>
-        </div>
-      </div>
+  <!-- VIEW 1: Home `/` — Minimal Centered Conversation + Floating Composer -->
+  <main class="view-chat" id="viewChat">
+    <div class="chat-scroll" id="chatScroll">
+      <div class="chat-column" id="chatFeed" role="log" aria-live="polite"></div>
+    </div>
 
-      <div class="feed" id="chatFeed" role="log" aria-live="polite"></div>
+    <div class="composer-dock">
+      <div class="composer-wrap">
+        <!-- Slash Command Autocomplete Popover -->
+        <div class="slash-menu" id="slashMenu" hidden role="listbox" aria-label="Slash commands"></div>
 
-      <form class="composer" id="chatForm">
-        <textarea id="promptInput" rows="2" placeholder="Talk to Erebus… (can save memories, schedule alarms, fetch URLs, or invoke mounted MCP tools)"></textarea>
-        <div class="composer-bar">
-          <span class="hint" id="composerHint">Durable Object hibernates between turns · Zero VPS</span>
-          <div class="composer-btns">
-            <button type="button" class="mini-btn danger" id="stopBtn" hidden>Stop ■</button>
-            <button type="submit" class="btn-primary" id="sendBtn">Send ↑</button>
+        <form class="composer-box" id="chatForm">
+          <div class="composer-input-row">
+            <span class="composer-caret" aria-hidden="true">&gt;</span>
+            <textarea
+              id="promptInput"
+              rows="1"
+              placeholder="Message Erebus or type / for commands…"
+              autocomplete="off"
+              spellcheck="false"
+            ></textarea>
           </div>
-        </div>
-      </form>
-    </section>
-
-    <!-- Right: 4-Tab Autonomous Control Console -->
-    <aside class="panel console-panel">
-      <div class="tabs" role="tablist">
-        <button type="button" class="tab active" data-tab="memory">Memory</button>
-        <button type="button" class="tab" data-tab="alarms">Alarms</button>
-        <button type="button" class="tab" data-tab="mcp">MCP Links</button>
-        <button type="button" class="tab" data-tab="config">Config</button>
-      </div>
-
-      <!-- Tab 1: SQLite Long-Term Memory -->
-      <div class="tab-body" id="tab-memory">
-        <div class="row">
-          <input id="memSearch" type="search" placeholder="Search SQLite memories…" />
-          <button type="button" class="mini-btn" id="memSearchBtn">Search</button>
-        </div>
-        <form class="stack-form" id="memForm">
-          <input id="memTitle" type="text" placeholder="Memory title (e.g. Preferred stack)" required />
-          <textarea id="memContent" rows="2" placeholder="Durable fact or preference injected into every turn…" required></textarea>
-          <div class="row">
-            <input id="memTags" type="text" placeholder="tags (optional)" />
-            <button type="submit" class="mini-btn primary">+ Save Memory</button>
+          <div class="composer-foot">
+            <div class="composer-meta">
+              <span id="composerSoul">BLACKWALL</span>
+              <span class="dot-sep">·</span>
+              <span id="composerCounts">0 mem · 0 alarms · 0 mcp</span>
+              <span class="dot-sep hide-sm">·</span>
+              <span class="hide-sm"><code>/</code> commands · <code>⌘K</code> palette</span>
+            </div>
+            <div class="composer-actions">
+              <button type="button" class="btn-subtle danger" id="stopBtn" hidden>Stop ■</button>
+              <button type="submit" class="btn-send" id="sendBtn">Send ↵</button>
+            </div>
           </div>
         </form>
-        <div class="list" id="memList"></div>
       </div>
-
-      <!-- Tab 2: Durable Object Self-Waking Alarms -->
-      <div class="tab-body" id="tab-alarms" hidden>
-        <form class="stack-form" id="alarmForm">
-          <input id="alarmName" type="text" placeholder="Schedule name (e.g. Morning briefing)" required />
-          <textarea id="alarmPrompt" rows="2" placeholder="Prompt Erebus will autonomously execute when the alarm fires…" required></textarea>
-          <div class="row">
-            <label class="field">
-              <span>Delay (sec)</span>
-              <input id="alarmDelay" type="number" min="10" value="300" />
-            </label>
-            <label class="field">
-              <span>Repeat (sec, 0=once)</span>
-              <input id="alarmInterval" type="number" min="0" value="0" />
-            </label>
-            <button type="submit" class="mini-btn primary">+ Schedule</button>
-          </div>
-        </form>
-        <div class="list" id="alarmList"></div>
-        <div class="section-lbl">Recent Edge Activity</div>
-        <div class="list compact" id="activityList"></div>
-      </div>
-
-      <!-- Tab 3: Bidirectional MCP Links -->
-      <div class="tab-body" id="tab-mcp" hidden>
-        <div class="info-box">
-          <strong>Outbound MCP (Attach Local / Cloud Bodies)</strong><br />
-          Connect your laptop over Cloudflare Tunnel or Tailscale Funnel:<br />
-          <code>zpi mcp serve --http --port 3927 --allow-playground --trust-proxy</code>
-        </div>
-        <form class="stack-form" id="mcpForm">
-          <div class="row">
-            <input id="mcpName" type="text" placeholder="Namespace (e.g. laptop)" required />
-            <input id="mcpToken" type="password" placeholder="Bearer token (optional)" />
-          </div>
-          <div class="row">
-            <input id="mcpUrl" type="url" placeholder="https://your-tunnel.example/mcp" required />
-            <button type="submit" class="mini-btn primary">+ Mount</button>
-          </div>
-        </form>
-        <div class="list" id="mcpList"></div>
-        <div class="info-box">
-          <strong>Inbound MCP Server</strong><br />
-          Other agents (Claude / local <code>zpi</code>) can query Erebus via:<br />
-          <code id="inboundMcpUrl">/mcp</code>
-        </div>
-      </div>
-
-      <!-- Tab 4: Hot Model & Channel Config -->
-      <div class="tab-body" id="tab-config" hidden>
-        <form class="stack-form" id="cfgForm">
-          <label class="field">
-            <span>Provider Wire Codec (inside zpi-core.wasm)</span>
-            <select id="cfgProvider">
-              <option value="openai">OpenAI Chat Completions</option>
-              <option value="openai-responses">OpenAI Responses API</option>
-              <option value="anthropic">Anthropic Messages</option>
-              <option value="gemini">Google Gemini SSE</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>API Endpoint URL</span>
-            <input id="cfgEndpoint" type="url" placeholder="https://api.openai.com/v1/chat/completions" />
-          </label>
-          <label class="field">
-            <span>Model ID</span>
-            <input id="cfgModel" type="text" placeholder="gpt-4.1-mini" />
-          </label>
-          <label class="field">
-            <span>API Key <small id="cfgKeyHint"></small></span>
-            <input id="cfgKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
-          </label>
-          <div class="row">
-            <label class="field">
-              <span>Thinking</span>
-              <select id="cfgThinking">
-                <option value="off">off</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>BM25 Context Mode</span>
-              <select id="cfgContext">
-                <option value="auto">auto</option>
-                <option value="on">on</option>
-                <option value="off">off</option>
-              </select>
-            </label>
-          </div>
-          <label class="field">
-            <span>Telegram Chat ID (for autonomous alarm alerts)</span>
-            <input id="cfgTelegramChat" type="text" placeholder="Optional numeric chat ID" />
-          </label>
-          <label class="field">
-            <span>System Prompt</span>
-            <textarea id="cfgSystem" rows="4"></textarea>
-          </label>
-          <button type="submit" class="btn-primary">Save Config to Durable Object</button>
-          <div class="hint" id="cfgStatus"></div>
-        </form>
-      </div>
-    </aside>
+    </div>
   </main>
 
-  <!-- Optional Bearer Auth Dialog -->
-  <dialog id="authDialog" class="dialog">
-    <form method="dialog" class="stack-form" id="authForm">
-      <h3>EREBUS ACCESS TOKEN</h3>
-      <p class="hint">Enter your <code>EREBUS_TOKEN</code> Bearer secret (stored only in <code>sessionStorage</code>).</p>
-      <input id="authTokenInput" type="password" placeholder="Paste EREBUS_TOKEN" autocomplete="off" />
-      <div class="row" style="justify-content: flex-end;">
-        <button type="button" class="mini-btn" id="authCancelBtn">Cancel</button>
+  <!-- VIEW 2: Control Plane `/admin` -->
+  <main class="view-admin" id="viewAdmin" hidden>
+    <div class="admin-shell">
+      <aside class="admin-nav" role="tablist" aria-label="Admin sections">
+        <div class="admin-nav-head">
+          <span class="mono-label">CONTROL PLANE</span>
+          <span class="admin-shard-badge" id="adminShardLabel">DO:primary</span>
+        </div>
+        <button type="button" class="admin-tab active" data-admin-tab="soul">Soul / Prompt</button>
+        <button type="button" class="admin-tab" data-admin-tab="models">Models &amp; Keys</button>
+        <button type="button" class="admin-tab" data-admin-tab="alarms">Alarms / Cron</button>
+        <button type="button" class="admin-tab" data-admin-tab="storage">Storage Inspector</button>
+        <button type="button" class="admin-tab" data-admin-tab="mcp">MCP Links</button>
+        <div class="admin-nav-foot">
+          <a href="/?blackwall=1" class="admin-foot-link" title="Preview Blackwall unauthenticated gate">Preview Blackwall Gate ↗</a>
+          <button type="button" class="admin-foot-link" id="authActionBtn">Access Key</button>
+        </div>
+      </aside>
+
+      <section class="admin-content">
+        <!-- Tab 1: Soul / Prompt & Custom Slash Commands -->
+        <div class="admin-pane" id="pane-soul">
+          <div class="pane-head">
+            <div>
+              <h1>Soul &amp; System Prompt</h1>
+              <p class="pane-sub">Choose a persona preset or edit the construct's core directives. Every save creates a rollback snapshot.</p>
+            </div>
+            <span class="mono-tag" id="soulActiveTag">BLACKWALL</span>
+          </div>
+
+          <div class="preset-grid" id="soulPresetGrid"></div>
+
+          <form class="card-form" id="soulForm">
+            <label class="field">
+              <span>System Prompt</span>
+              <textarea id="soulPromptInput" rows="9" class="mono-area" placeholder="System prompt directives…"></textarea>
+            </label>
+            <div class="form-row-end">
+              <span class="muted-note" id="soulSaveMsg"></span>
+              <button type="submit" class="btn-primary">Save Soul Snapshot</button>
+            </div>
+          </form>
+
+          <div class="split-grid">
+            <div class="subcard">
+              <div class="subcard-head">
+                <h2>Revision History</h2>
+                <span class="mono-dim">Latest 20</span>
+              </div>
+              <div class="item-list" id="soulRevList"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <h2>Custom Slash Commands</h2>
+                <span class="mono-dim">Use <code>{{args}}</code></span>
+              </div>
+              <form class="compact-form" id="cmdForm">
+                <div class="row-2">
+                  <input id="cmdName" type="text" placeholder="name (e.g. brief)" required />
+                  <input id="cmdDesc" type="text" placeholder="Short description" />
+                </div>
+                <textarea id="cmdTemplate" rows="2" placeholder="Prompt template (e.g. Fetch HN and summarize {{args}})…" required></textarea>
+                <div class="form-row-end">
+                  <button type="submit" class="btn-subtle primary">+ Save /command</button>
+                </div>
+              </form>
+              <div class="item-list" id="customCmdList"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Models, Keys & Session Vitals -->
+        <div class="admin-pane" id="pane-models" hidden>
+          <div class="pane-head">
+            <div>
+              <h1>Models &amp; Keys</h1>
+              <p class="pane-sub">Stored privately inside this Durable Object's SQLite KV. Keys are never returned in plaintext.</p>
+            </div>
+          </div>
+
+          <div class="vitals-strip" id="vitalsStrip">
+            <div class="vital-box"><span class="vk">KERNEL</span><strong id="vKernel">—</strong></div>
+            <div class="vital-box"><span class="vk">TURNS / MSGS</span><strong id="vTurns">0 / 0</strong></div>
+            <div class="vital-box"><span class="vk">BM25 SAVED</span><strong id="vBm25">0 B</strong></div>
+            <div class="vital-box"><span class="vk">CACHE HIT</span><strong id="vCache">0%</strong></div>
+          </div>
+
+          <form class="card-form" id="cfgForm">
+            <div class="row-2">
+              <label class="field">
+                <span>Provider</span>
+                <select id="cfgProvider">
+                  <option value="openai">OpenAI Compatible</option>
+                  <option value="openai-responses">OpenAI Responses</option>
+                  <option value="anthropic">Anthropic Messages</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Model ID</span>
+                <input id="cfgModel" type="text" placeholder="gpt-4.1-mini / claude-sonnet-4-5" />
+              </label>
+            </div>
+            <label class="field">
+              <span>API Endpoint URL</span>
+              <input id="cfgEndpoint" type="url" placeholder="https://api.openai.com/v1/chat/completions" />
+            </label>
+            <div class="row-2">
+              <label class="field">
+                <span>API Key <small id="cfgKeyHint" class="mono-dim"></small></span>
+                <input id="cfgApiKey" type="password" placeholder="Leave blank to keep saved key" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Telegram Chat ID (optional)</span>
+                <input id="cfgTgChat" type="text" placeholder="Auto-filled on first bot message" />
+              </label>
+            </div>
+            <div class="row-2">
+              <label class="field">
+                <span>Thinking Effort</span>
+                <select id="cfgThinking">
+                  <option value="off">off</option>
+                  <option value="minimal">minimal</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>BM25 Context Mode</span>
+                <select id="cfgContext">
+                  <option value="auto">auto</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row-end">
+              <button type="submit" class="btn-primary">Save Model Config</button>
+            </div>
+          </form>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Active Thread Maintenance</h2>
+              <span class="mono-dim">Preserves SQLite memories &amp; alarms</span>
+            </div>
+            <div class="action-bar">
+              <button type="button" class="btn-subtle" id="adminRewindBtn">↺ Rewind 1 Turn</button>
+              <button type="button" class="btn-subtle" id="adminCompactBtn">🗜 Compact Context</button>
+              <button type="button" class="btn-subtle danger" id="adminResetBtn">✕ Clear Thread</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Alarms / Cron -->
+        <div class="admin-pane" id="pane-alarms" hidden>
+          <div class="pane-head">
+            <div>
+              <h1>Durable Object Alarms</h1>
+              <p class="pane-sub">Self-waking schedules backed by DO storage alarms. Results push live via WebSocket &amp; Telegram.</p>
+            </div>
+          </div>
+
+          <form class="card-form" id="alarmForm">
+            <div class="row-3">
+              <label class="field span-2">
+                <span>Schedule Name</span>
+                <input id="alarmName" type="text" placeholder="e.g. Morning GitHub & HN Digest" required />
+              </label>
+              <label class="field">
+                <span>Delay (sec)</span>
+                <input id="alarmDelay" type="number" min="10" value="300" />
+              </label>
+            </div>
+            <div class="row-3">
+              <label class="field span-2">
+                <span>Autonomous Prompt</span>
+                <textarea id="alarmPrompt" rows="2" placeholder="Prompt Erebus executes when the DO wakes up…" required></textarea>
+              </label>
+              <label class="field">
+                <span>Repeat (sec, 0=once)</span>
+                <input id="alarmInterval" type="number" min="0" value="0" />
+              </label>
+            </div>
+            <div class="form-row-end">
+              <button type="submit" class="btn-primary">+ Arm Alarm</button>
+            </div>
+          </form>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Scheduled Pulses</h2>
+              <span class="mono-dim" id="alarmNextMeta">Next: none</span>
+            </div>
+            <div class="item-list" id="alarmList"></div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Storage Inspector (SQLite Memories + Activity Log) -->
+        <div class="admin-pane" id="pane-storage" hidden>
+          <div class="pane-head">
+            <div>
+              <h1>Storage Inspector</h1>
+              <p class="pane-sub">Inspect, search, or edit durable SQLite engrams injected into every turn, plus edge activity telemetry.</p>
+            </div>
+          </div>
+
+          <div class="split-grid">
+            <div class="subcard">
+              <div class="subcard-head">
+                <h2>SQLite Memories</h2>
+                <div class="inline-search">
+                  <input id="memSearch" type="search" placeholder="Filter memories…" />
+                  <button type="button" class="btn-subtle" id="memSearchBtn">Filter</button>
+                </div>
+              </div>
+              <form class="compact-form" id="memForm">
+                <div class="row-2">
+                  <input id="memTitle" type="text" placeholder="Title (e.g. Coding stack)" required />
+                  <input id="memTags" type="text" placeholder="tags (optional)" />
+                </div>
+                <textarea id="memContent" rows="2" placeholder="Durable fact or preference…" required></textarea>
+                <div class="form-row-end">
+                  <button type="submit" class="btn-subtle primary">+ Save Memory</button>
+                </div>
+              </form>
+              <div class="item-list" id="memList"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <h2>Edge Activity Log</h2>
+                <button type="button" class="btn-subtle" id="refreshActivityBtn">Refresh</button>
+              </div>
+              <div class="item-list compact" id="activityList"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 5: MCP Links -->
+        <div class="admin-pane" id="pane-mcp" hidden>
+          <div class="pane-head">
+            <div>
+              <h1>MCP External Rigs &amp; Inbound Interface</h1>
+              <p class="pane-sub">Mount remote or local Streamable HTTP MCP servers (via Cloudflare Tunnel / Tailscale Funnel) as live tools.</p>
+            </div>
+          </div>
+
+          <form class="card-form" id="mcpForm">
+            <div class="row-2">
+              <label class="field">
+                <span>Namespace</span>
+                <input id="mcpName" type="text" placeholder="e.g. laptop" required />
+              </label>
+              <label class="field">
+                <span>Bearer Token (optional)</span>
+                <input id="mcpToken" type="password" placeholder="Optional MCP auth token" autocomplete="off" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Streamable HTTP Endpoint URL</span>
+              <input id="mcpUrl" type="url" placeholder="https://mcp.example.com/mcp" required />
+            </label>
+            <div class="form-row-end">
+              <span class="muted-note">Local bridge: <code>zpi mcp serve --http --port 3927 --allow-playground --trust-proxy</code></span>
+              <button type="submit" class="btn-primary">+ Mount MCP Rig</button>
+            </div>
+          </form>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Mounted Outbound Rigs</h2>
+              <span class="mono-dim">Streamable HTTP 2025-11-25</span>
+            </div>
+            <div class="item-list" id="mcpList"></div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Inbound Erebus MCP Endpoint</h2>
+              <span class="mono-dim">Connect local zpi / IDE to this DO</span>
+            </div>
+            <pre class="code-snippet"><code id="inboundMcpSnippet"></code></pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Global Command Palette (⌘K) -->
+  <div class="modal-backdrop" id="paletteModal" hidden>
+    <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+      <div class="palette-head">
+        <span class="composer-caret">&gt;</span>
+        <input id="paletteInput" type="text" placeholder="Type a command, switch DO shard (e.g. work), or jump to /admin…" autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div class="palette-list" id="paletteList"></div>
+      <div class="palette-foot">
+        <span><kbd>↑↓</kbd> navigate</span>
+        <span><kbd>↵</kbd> execute</span>
+        <span><kbd>⌘K</kbd> toggle</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Optional Access Key Modal (when EREBUS_TOKEN is set or user clicks Access Key) -->
+  <div class="modal-backdrop" id="authModal" hidden>
+    <form class="dialog" id="authForm" role="dialog" aria-modal="true">
+      <h3>Operator Access Key</h3>
+      <p class="dialog-sub">Authenticate via secure HttpOnly session cookie (supports WebSocket &amp; Blackwall Gate).</p>
+      <input id="authTokenInput" type="password" placeholder="EREBUS_TOKEN" autocomplete="off" />
+      <div class="dialog-actions">
+        <button type="button" class="btn-subtle danger" id="authLogoutBtn">Sign Out</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn-subtle" id="authCancelBtn">Cancel</button>
         <button type="submit" class="btn-primary">Unlock</button>
       </div>
     </form>
-  </dialog>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
 
   <script type="module" src="/src/web/app.js"></script>
 </body>

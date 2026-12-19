@@ -10,7 +10,7 @@ export default defineConfig({
     assets: {
       htmlHandling: "auto-trailing-slash",
       notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/api/*", "/mcp", "/telegram/*", "/health"],
+      runWorkerFirst: ["/", "/admin", "/admin/*", "/auth/*", "/api/*", "/mcp", "/telegram/*", "/health"],
     },
     exports: {
       ErebusAgent: exports.durableObject({
@@ -22,6 +22,7 @@ export default defineConfig({
         worker: "erebus",
         exportName: "ErebusAgent",
       }),
+      ASSETS: bindings.assets(),
     },
     observability: {
       enabled: true,
