@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.cloudflare/
+.wrangler/
+.dev.vars
+src/vendor/zpi-core.wasm
+src/vendor/zpi-core.mjs
+src/vendor/zpi-core.d.mts
+.DS_Store

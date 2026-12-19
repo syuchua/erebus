@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>EREBUS — Zero-VPS Autonomous Edge Agent</title>
+  <meta name="theme-color" content="#09090b" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/src/web/style.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand-wrap">
+      <img src="/favicon.svg" alt="Erebus" width="26" height="26" />
+      <span class="brand-name">EREBUS</span>
+      <span class="brand-tag">// EDGE DO · ZPI-CORE.WASM</span>
+    </div>
+    <div class="telemetry" id="telemetry">
+      <span class="pill"><i class="dot" id="healthDot"></i><span id="statWasm">booting…</span></span>
+      <span class="pill" id="statModel">—</span>
+      <span class="pill accent" id="statBm25">BM25 0 B</span>
+      <span class="pill" id="statCounts">0 mem · 0 alarms · 0 mcp</span>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="btn-ghost" id="authBtn" title="Set Bearer Token">🔑 Auth</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Left: Live Chat Stream -->
+    <section class="panel chat-panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <span class="dot live" id="runDot"></span>
+          <span>NEURAL LINK</span>
+          <code class="badge" id="statusBadge">IDLE</code>
+        </div>
+        <div class="panel-actions">
+          <button type="button" class="mini-btn" id="rewindBtn" title="Undo last turn">↺ Rewind</button>
+          <button type="button" class="mini-btn" id="compactBtn" title="Compact conversation context">🗜 Compact</button>
+          <button type="button" class="mini-btn danger" id="resetBtn" title="Clear thread (keeps SQLite memories)">New Thread</button>
+        </div>
+      </div>
+
+      <div class="feed" id="chatFeed" role="log" aria-live="polite"></div>
+
+      <form class="composer" id="chatForm">
+        <textarea id="promptInput" rows="2" placeholder="Talk to Erebus… (can save memories, schedule alarms, fetch URLs, or invoke mounted MCP tools)"></textarea>
+        <div class="composer-bar">
+          <span class="hint" id="composerHint">Durable Object hibernates between turns · Zero VPS</span>
+          <div class="composer-btns">
+            <button type="button" class="mini-btn danger" id="stopBtn" hidden>Stop ■</button>
+            <button type="submit" class="btn-primary" id="sendBtn">Send ↑</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- Right: 4-Tab Autonomous Control Console -->
+    <aside class="panel console-panel">
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="memory">Memory</button>
+        <button type="button" class="tab" data-tab="alarms">Alarms</button>
+        <button type="button" class="tab" data-tab="mcp">MCP Links</button>
+        <button type="button" class="tab" data-tab="config">Config</button>
+      </div>
+
+      <!-- Tab 1: SQLite Long-Term Memory -->
+      <div class="tab-body" id="tab-memory">
+        <div class="row">
+          <input id="memSearch" type="search" placeholder="Search SQLite memories…" />
+          <button type="button" class="mini-btn" id="memSearchBtn">Search</button>
+        </div>
+        <form class="stack-form" id="memForm">
+          <input id="memTitle" type="text" placeholder="Memory title (e.g. Preferred stack)" required />
+          <textarea id="memContent" rows="2" placeholder="Durable fact or preference injected into every turn…" required></textarea>
+          <div class="row">
+            <input id="memTags" type="text" placeholder="tags (optional)" />
+            <button type="submit" class="mini-btn primary">+ Save Memory</button>
+          </div>
+        </form>
+        <div class="list" id="memList"></div>
+      </div>
+
+      <!-- Tab 2: Durable Object Self-Waking Alarms -->
+      <div class="tab-body" id="tab-alarms" hidden>
+        <form class="stack-form" id="alarmForm">
+          <input id="alarmName" type="text" placeholder="Schedule name (e.g. Morning briefing)" required />
+          <textarea id="alarmPrompt" rows="2" placeholder="Prompt Erebus will autonomously execute when the alarm fires…" required></textarea>
+          <div class="row">
+            <label class="field">
+              <span>Delay (sec)</span>
+              <input id="alarmDelay" type="number" min="10" value="300" />
+            </label>
+            <label class="field">
+              <span>Repeat (sec, 0=once)</span>
+              <input id="alarmInterval" type="number" min="0" value="0" />
+            </label>
+            <button type="submit" class="mini-btn primary">+ Schedule</button>
+          </div>
+        </form>
+        <div class="list" id="alarmList"></div>
+        <div class="section-lbl">Recent Edge Activity</div>
+        <div class="list compact" id="activityList"></div>
+      </div>
+
+      <!-- Tab 3: Bidirectional MCP Links -->
+      <div class="tab-body" id="tab-mcp" hidden>
+        <div class="info-box">
+          <strong>Outbound MCP (Attach Local / Cloud Bodies)</strong><br />
+          Connect your laptop over Cloudflare Tunnel or Tailscale Funnel:<br />
+          <code>zpi mcp serve --http --port 3927 --allow-playground --trust-proxy</code>
+        </div>
+        <form class="stack-form" id="mcpForm">
+          <div class="row">
+            <input id="mcpName" type="text" placeholder="Namespace (e.g. laptop)" required />
+            <input id="mcpToken" type="password" placeholder="Bearer token (optional)" />
+          </div>
+          <div class="row">
+            <input id="mcpUrl" type="url" placeholder="https://your-tunnel.example/mcp" required />
+            <button type="submit" class="mini-btn primary">+ Mount</button>
+          </div>
+        </form>
+        <div class="list" id="mcpList"></div>
+        <div class="info-box">
+          <strong>Inbound MCP Server</strong><br />
+          Other agents (Claude / local <code>zpi</code>) can query Erebus via:<br />
+          <code id="inboundMcpUrl">/mcp</code>
+        </div>
+      </div>
+
+      <!-- Tab 4: Hot Model & Channel Config -->
+      <div class="tab-body" id="tab-config" hidden>
+        <form class="stack-form" id="cfgForm">
+          <label class="field">
+            <span>Provider Wire Codec (inside zpi-core.wasm)</span>
+            <select id="cfgProvider">
+              <option value="openai">OpenAI Chat Completions</option>
+              <option value="openai-responses">OpenAI Responses API</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="gemini">Google Gemini SSE</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>API Endpoint URL</span>
+            <input id="cfgEndpoint" type="url" placeholder="https://api.openai.com/v1/chat/completions" />
+          </label>
+          <label class="field">
+            <span>Model ID</span>
+            <input id="cfgModel" type="text" placeholder="gpt-4.1-mini" />
+          </label>
+          <label class="field">
+            <span>API Key <small id="cfgKeyHint"></small></span>
+            <input id="cfgKey" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
+          </label>
+          <div class="row">
+            <label class="field">
+              <span>Thinking</span>
+              <select id="cfgThinking">
+                <option value="off">off</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>BM25 Context Mode</span>
+              <select id="cfgContext">
+                <option value="auto">auto</option>
+                <option value="on">on</option>
+                <option value="off">off</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>Telegram Chat ID (for autonomous alarm alerts)</span>
+            <input id="cfgTelegramChat" type="text" placeholder="Optional numeric chat ID" />
+          </label>
+          <label class="field">
+            <span>System Prompt</span>
+            <textarea id="cfgSystem" rows="4"></textarea>
+          </label>
+          <button type="submit" class="btn-primary">Save Config to Durable Object</button>
+          <div class="hint" id="cfgStatus"></div>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Optional Bearer Auth Dialog -->
+  <dialog id="authDialog" class="dialog">
+    <form method="dialog" class="stack-form" id="authForm">
+      <h3>EREBUS ACCESS TOKEN</h3>
+      <p class="hint">Enter your <code>EREBUS_TOKEN</code> Bearer secret (stored only in <code>sessionStorage</code>).</p>
+      <input id="authTokenInput" type="password" placeholder="Paste EREBUS_TOKEN" autocomplete="off" />
+      <div class="row" style="justify-content: flex-end;">
+        <button type="button" class="mini-btn" id="authCancelBtn">Cancel</button>
+        <button type="submit" class="btn-primary">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/src/web/app.js"></script>
+</body>
+</html>
