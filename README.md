@@ -4,47 +4,119 @@
 > Powered by [`zpi-core.wasm`](https://github.com/syuchua/zpi) (Zig 0.17, `0 host imports`, ~143 KiB gzip) + Cloudflare Workers & SQLite Durable Objects.
 
 Erebus lives inside isolated per-shard **Cloudflare Durable Objects** (`primary`, `work`, `research`, or any custom shard):
-- **Hibernating WASM Soul**: Boots `zpi-core.wasm` in `< 1 ms`, restores full conversation history + pure-Zig BM25 `ctx_N` indexes via `importState()`, runs multi-step tool turns, persists via `exportState()`, and hibernates at near-\$0 idle cost.
-- **Restrained Dark Cyber UI (~18 KiB gzip, zero frameworks)**:
+- **Hibernating WASM Soul**: Boots `zpi-core.wasm` in `< 5 ms`, restores full conversation history + pure-Zig BM25 `ctx_N` indexes via `importState()`, runs multi-step tool turns, persists via `exportState()`, and hibernates at near-\$0 idle cost.
+- **Restrained Dark Cyber UI (~18.5 KiB gzip, zero frameworks)**:
   - **`/` Chat View**: Centered conversation stream, floating composer, ultra-slim tmux status bar (`DO` shard, live state `IDLE → WAKING_DO → THINKING → TOOL_CALL`, Cloudflare Edge PoP & latency, `WS` link), single-line collapsible terminal tool logs, `/` slash-command autocomplete, and global `⌘K` command palette.
   - **`/admin` Control Plane**: `Soul / Prompt` (3 built-in presets including `EREBUS // BLACKWALL`, revision history rollback, and custom SQLite `/command` templates), `Models & Keys`, `Alarms / Cron` (with manual `Run Now`), `Storage Inspector` (SQLite memories + edge activity), and `MCP Links`.
-  - **Blackwall Gate**: Unauthenticated visitors see a pure monochrome terminal screen (`[BLACKWALL] ACCESS DENIED. NO ACTIVE DAEMON.`) with HttpOnly session cookie unlock (and optional Cloudflare Access support via `CF_ACCESS_TRUST_HEADER=true`).
+  - **Blackwall Gate**: Unauthenticated visitors see a pure monochrome terminal screen (`[BLACKWALL] ACCESS DENIED. NO ACTIVE DAEMON.`) with `HttpOnly` session cookie unlock (and optional Cloudflare Access support via `CF_ACCESS_TRUST_HEADER=true`).
 - **Unified Slash Command Engine**: Shared across Web PWA and Telegram (`/status`, `/cost`, `/soul`, `/model`, `/thinking`, `/remember`, `/memory`, `/forget`, `/search`, `/alarm`, `/alarms`, `/run`, `/mcp`, `/rewind`, `/compact`, `/reset`, `/agent`, `/admin`, plus custom SQLite commands).
 - **WebSocket Hibernation API**: Zero-idle-cost real-time push from the Durable Object to open browser tabs for live state transitions and autonomous `alarm()` notifications.
 - **Bidirectional MCP**:
-  - **Outbound (`ZpiMcpClient`)**: Dynamically mount remote Streamable HTTP MCP servers — including your own laptop via `zpi mcp serve --http --allow-playground --trust-proxy` over Cloudflare Tunnel or Tailscale Funnel.
+  - **Outbound (`ZpiMcpClient`)**: Dynamically mount remote Streamable HTTP MCP servers — including your own laptop via `zpi mcp serve --http --trust-proxy` over Tailscale Funnel or Cloudflare Tunnel.
   - **Inbound (`ZpiMcpServer`)**: Exposes `/mcp` (Bearer-protected) so Claude, ChatGPT, or local `zpi` can query Erebus's memory, schedules, or delegate tasks.
 
-## Quickstart (Local)
+---
+
+## 1. Local Development
+
+Requires **Node.js 22.18+**.
 
 ```bash
+git clone https://github.com/syuchua/erebus.git
+cd erebus
 npm install
 npm run dev
 ```
 
-Open the printed local URL, configure your model provider/endpoint/API key in **`/admin` → Models & Keys**, and start chatting (or try `/status`, `/soul`, `⌘K`, and `/?blackwall=1`).
+`predev` / `prebuild` automatically downloads `zpi-core.wasm` from `syuchua/zpi` GitHub Releases and verifies its SHA-256 checksum (or copies from a sibling `../zpi` checkout if present).
 
-## Production Secrets (Cloudflare)
+Open the printed local URL, configure your model provider/endpoint/API key in **`/admin` → Models & Keys**, and start chatting (try `/status`, `/soul`, `⌘K`, or `/?blackwall=1`).
 
-Create a `.secrets` file (never commit it) and deploy via `cf`:
+---
+
+## 2. Deploy to Cloudflare (CLI)
+
+First sign in to Cloudflare (`npx cf auth login`), then create a local `.secrets` JSON file (gitignored, never commit it):
 
 ```bash
 cat <<'EOF' > .secrets
-EREBUS_TOKEN=your-long-random-access-token
-TELEGRAM_BOT_TOKEN=optional-telegram-bot-token
-TELEGRAM_WEBHOOK_SECRET=optional-webhook-secret
-TELEGRAM_ALLOWED_CHAT_ID=optional-numeric-chat-id
+{
+  "EREBUS_TOKEN": "replace-with-a-long-random-access-key"
+}
 EOF
+chmod 600 .secrets
 
+# Deploy to *.workers.dev:
 npm run deploy -- --secrets-file .secrets
+
+# Or bind a custom domain on your Cloudflare zone (recommended):
+EREBUS_DOMAIN=erebus.example.com npm run deploy -- --secrets-file .secrets
 ```
 
-Or bind your Telegram Webhook once deployed:
+> **Tip**: Using a custom domain (`EREBUS_DOMAIN=erebus.example.com`) is strongly recommended for production stability, WebSockets, and custom cookies.
+
+---
+
+## 3. One-Click Deploy via GitHub Actions
+
+This repository includes two workflows:
+- **`.github/workflows/ci.yml`**: Automatically runs `sync:core` → `tsc --noEmit` → `npm test` → `cf build` on every push and PR.
+- **`.github/workflows/deploy.yml`**: Manual **Deploy to Cloudflare** button (**Actions → Deploy to Cloudflare → Run workflow**) that runs the full check & build pipeline and deploys automatically via `cf deploy --prebuilt --force`.
+
+### Required GitHub Secrets & Optional Variables
+
+Go to **Repository → Settings → Secrets and variables → Actions**:
+
+| Kind | Name | Required | Description |
+| :--- | :--- | :---: | :--- |
+| **Secret** | `CLOUDFLARE_API_TOKEN` | **Yes** | Cloudflare API token with **Workers Scripts: Edit**, **Workers Routes / Custom Domains: Edit** (if using a custom domain), and **Account Settings: Read**. |
+| **Secret** | `CLOUDFLARE_ACCOUNT_ID` | Optional | Set if your API token has access to multiple Cloudflare accounts. |
+| **Secret** | `EREBUS_TOKEN` | Recommended | Operator access key enabling the **Blackwall Gate**, `/api/*` auth, and `/mcp` Bearer auth. If omitted on subsequent deploys, existing Worker secrets are preserved. |
+| **Variable** | `EREBUS_DOMAIN` | Optional | Default custom domain to bind (e.g. `erebus.example.com`). Can also be overridden per run in the workflow dispatch dialog. |
+| **Secret** | `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot token for `/telegram/webhook` chat & alarm pushes. |
+| **Secret** | `TELEGRAM_WEBHOOK_SECRET` | Optional | Secret header verified on `X-Telegram-Bot-Api-Secret-Token`. |
+| **Secret** | `TELEGRAM_ALLOWED_CHAT_ID` | Optional | Restrict Telegram Bot replies and alarm alerts to a single numeric chat ID. |
+| **Secret** | `CF_ACCESS_TRUST_HEADER` | Optional | Set to `true` only if protecting `/` and `/admin` behind Cloudflare Access Zero Trust. |
+
+Once `CLOUDFLARE_API_TOKEN` (and optionally `EREBUS_TOKEN` / `EREBUS_DOMAIN`) are configured:
+1. Open the **Actions** tab on GitHub.
+2. Select **Deploy to Cloudflare** in the left sidebar.
+3. Click **Run workflow** (optionally typing a custom domain or `zpi-core` tag).
+
+---
+
+## 4. Connect Your Local Machine via MCP (Tailscale Funnel / Cloudflare Tunnel)
+
+Because Erebus runs on Cloudflare's global edge, it cannot directly reach `http://127.0.0.1:3927/mcp` (Cloudflare blocks direct IP/loopback outbound fetches with `error code: 1003`). Expose your local `zpi mcp serve` over HTTPS with `--trust-proxy` and `--token`:
+
+```bash
+# 1. Start local Zpi MCP bridge (with OS Seatbelt/Landlock sandbox enabled)
+zpi mcp serve --http --port 3927 --token "your-mcp-secret" --trust-proxy --allow-playground
+
+# 2a. Expose via Tailscale Funnel (persistent HTTPS hostname):
+tailscale funnel 3927
+# -> https://<your-machine>.<tailnet>.ts.net
+
+# 2b. Or expose via Cloudflare Quick Tunnel (instant temporary HTTPS hostname):
+cloudflared tunnel --url http://127.0.0.1:3927
+# -> https://<random>.trycloudflare.com
+```
+
+Then open **`/admin` → MCP Links**, add `https://<your-tunnel-host>/mcp` + the same Bearer token, and click **Probe**.
+
+---
+
+## 5. Optional Telegram Bot Webhook
+
+After deployment, bind your Telegram bot to `/telegram/webhook`:
+
 ```bash
 curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://<your-worker>.workers.dev/telegram/webhook","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
+  -d '{"url":"https://<your-erebus-domain>/telegram/webhook","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
 ```
+
+Telegram shares the exact same Durable Object session, SQLite memory vault, alarms, and unified `/slash` commands as the Web UI.
 
 ## License
 

@@ -1,0 +1,117 @@
+name: Deploy to Cloudflare
+
+on:
+  workflow_dispatch:
+    inputs:
+      erebus_domain:
+        description: "Optional custom domain (e.g. erebus.example.com). Overrides vars.EREBUS_DOMAIN when set."
+        required: false
+        default: ""
+      zpi_core_version:
+        description: "Optional zpi-core.wasm release tag (default: v0.5.8)"
+        required: false
+        default: ""
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Verify & Deploy Worker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Check Cloudflare API Token
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Missing repository secret CLOUDFLARE_API_TOKEN. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Sync & verify zpi-core.wasm
+        env:
+          ZPI_CORE_VERSION: ${{ inputs.zpi_core_version }}
+        run: npm run sync:core
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build Cloudflare Worker & PWA bundle
+        env:
+          EREBUS_DOMAIN: ${{ inputs.erebus_domain || vars.EREBUS_DOMAIN }}
+        run: npm run build
+
+      - name: Prepare optional Worker secrets file
+        id: prep_secrets
+        env:
+          EREBUS_TOKEN: ${{ secrets.EREBUS_TOKEN }}
+          CF_ACCESS_TRUST_HEADER: ${{ secrets.CF_ACCESS_TRUST_HEADER }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          TELEGRAM_ALLOWED_CHAT_ID: ${{ secrets.TELEGRAM_ALLOWED_CHAT_ID }}
+          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
+          LLM_ENDPOINT: ${{ secrets.LLM_ENDPOINT }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const keys = [
+              "EREBUS_TOKEN",
+              "CF_ACCESS_TRUST_HEADER",
+              "TELEGRAM_BOT_TOKEN",
+              "TELEGRAM_WEBHOOK_SECRET",
+              "TELEGRAM_ALLOWED_CHAT_ID",
+              "LLM_PROVIDER",
+              "LLM_ENDPOINT",
+              "LLM_MODEL",
+              "LLM_API_KEY"
+            ];
+            const out = {};
+            for (const k of keys) {
+              const v = (process.env[k] || "").trim();
+              if (v) out[k] = v;
+            }
+            const count = Object.keys(out).length;
+            if (count > 0) {
+              fs.writeFileSync(".ci-secrets.json", JSON.stringify(out, null, 2), { mode: 0o600 });
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_secrets=true\n");
+              console.log(`Prepared ${count} secret(s) for Worker upload.`);
+            } else {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_secrets=false\n");
+              console.log("No optional runtime secrets provided; preserving existing Worker secrets.");
+            }
+          '
+
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EREBUS_DOMAIN: ${{ inputs.erebus_domain || vars.EREBUS_DOMAIN }}
+        run: |
+          if [ "${{ steps.prep_secrets.outputs.has_secrets }}" = "true" ]; then
+            npx cf deploy --prebuilt --force --secrets-file .ci-secrets.json
+          else
+            npx cf deploy --prebuilt --force
+          fi
+
+      - name: Cleanup temporary secrets file
+        if: always()
+        run: rm -f .ci-secrets.json

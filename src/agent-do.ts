@@ -1596,6 +1596,19 @@ export class ErebusAgent extends DurableObject<Env> {
         protocolVersion: info.protocolVersion,
         tools: info.tools.map((t) => ({ name: t.name, description: t.description || "" })),
       };
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (raw.includes("error code: 1003")) {
+        throw new Error(
+          `${raw} — Cloudflare Workers cannot reach direct IPs / 127.0.0.1. Expose your local MCP via HTTPS using \`cloudflared tunnel --url http://127.0.0.1:3927\` or \`tailscale funnel 3927\`.`,
+        );
+      }
+      if (raw.includes("Invalid Host header")) {
+        throw new Error(
+          `${raw} — Restart your local MCP bridge with \`--trust-proxy\` (e.g. \`zpi mcp serve --http --port 3927 --token <secret> --trust-proxy --allow-playground\`).`,
+        );
+      }
+      throw err;
     } finally {
       await client.close().catch(() => {});
     }

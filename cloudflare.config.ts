@@ -1,5 +1,11 @@
 import { bindings, defineConfig, exports } from "@cloudflare/config";
 
+const envDomain = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.EREBUS_DOMAIN || "";
+const customDomains = envDomain
+  .split(",")
+  .map((d: string) => d.trim())
+  .filter(Boolean);
+
 export default defineConfig({
   worker: {
     name: "erebus",
@@ -7,6 +13,7 @@ export default defineConfig({
     compatibilityFlags: ["fetch_redirect_error"],
     entrypoint: "./src/index.ts",
     workersDev: true,
+    ...(customDomains.length > 0 ? { domains: customDomains } : {}),
     assets: {
       htmlHandling: "auto-trailing-slash",
       notFoundHandling: "single-page-application",
