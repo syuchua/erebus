@@ -3,6 +3,14 @@
 > **Zero-VPS Autonomous Personal Agent on the Edge.**  
 > Powered by [`zpi-core.wasm`](https://github.com/syuchua/zpi) (Zig 0.17, `0 host imports`, ~143 KiB gzip) + Cloudflare Workers & SQLite Durable Objects.
 
+<p align="center">
+  <img src="assets/chat-view.png" alt="Erebus minimal dark chat interface with tmux status bar and slash command autocomplete" width="100%" />
+</p>
+
+| Control Plane (`/admin` · Soul & Prompt) | Global Command Palette (`⌘K`) | Blackwall Access Gate |
+| :---: | :---: | :---: |
+| <img src="assets/admin-soul.png" alt="Admin Soul & Prompt control plane with presets and revision history" /> | <img src="assets/palette-cmdk.png" alt="Global Cmd+K command palette for DO shard switching and quick navigation" /> | <img src="assets/blackwall-gate.png" alt="Blackwall unauthenticated access gate on Cloudflare Edge" /> |
+
 Erebus lives inside isolated per-shard **Cloudflare Durable Objects** (`primary`, `work`, `research`, or any custom shard):
 - **Hibernating WASM Soul**: Boots `zpi-core.wasm` in `< 5 ms`, restores full conversation history + pure-Zig BM25 `ctx_N` indexes via `importState()`, runs multi-step tool turns, persists via `exportState()`, and hibernates at near-\$0 idle cost.
 - **Restrained Dark Cyber UI (~18.5 KiB gzip, zero frameworks)**:
