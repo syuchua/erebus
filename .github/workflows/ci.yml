@@ -35,6 +35,9 @@ jobs:
       - name: Sync & verify zpi-core.wasm from GitHub Releases
         run: npm run sync:core
 
+      - name: Build edge shell WASM
+        run: npm run build:edge-shell
+
       - name: TypeScript typecheck
         run: npx tsc --noEmit
 

@@ -196,11 +196,13 @@
               <label class="field"><span>Edge Shell</span><select id="cfgShellEnabled"><option value="false">Disabled</option><option value="true">Enabled</option></select></label>
               <label class="field"><span>Remote Browser</span><select id="cfgBrowserEnabled"><option value="false">Disabled</option><option value="true">Enabled</option></select></label>
               <label class="field"><span>Browser Provider</span><select id="cfgBrowserProvider"><option value="cf-browser-run">Cloudflare Browser Run</option><option value="custom-cdp">Custom page-level CDP</option></select></label>
+              <label class="field"><span>Page JavaScript evaluation</span><select id="cfgBrowserEvalEnabled"><option value="false">Disabled</option><option value="true">Enabled for trusted pages</option></select></label>
             </div>
             <label class="field">
               <span>Page-level CDP WebSocket URL <small id="cfgCdpHint" class="mono-dim"></small></span>
-              <input id="cfgCdpUrl" type="password" placeholder="Browserless / Browserbase wss://…" autocomplete="new-password" />
+              <input id="cfgCdpUrl" type="password" placeholder="wss://host.example/devtools/page/…" autocomplete="new-password" />
             </label>
+            <p class="field-hint">Use a public page-level endpoint without query parameters here. Put token-bearing URLs in the Worker secret <code>CDP_WS_URL</code>.</p>
             <label class="field"><span><input id="cfgCdpClear" type="checkbox" /> Clear saved CDP URL</span></label>
             <label class="field">
               <span>API Endpoint URL</span>

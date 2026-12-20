@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { safeEdgeWebFetch, stripHtmlToText } from "../src/web-fetch.ts";
+import { isPrivateOrBlockedHost, safeEdgeWebFetch, stripHtmlToText } from "../src/web-fetch.ts";
+
+test("host policy blocks special-use IPv4, IPv6, and trailing-dot local names", () => {
+  for (const host of [
+    "127.0.0.1", "127.1", "0177.0.0.1", "192.0.2.8", "192.88.99.1", "198.18.0.1", "203.0.113.8",
+    "localhost.", "foo.localhost", "[::ffff:7f00:1]", "[::7f00:1]", "[fc00::1]", "[fe80::1]", "[fec0::1]", "[2001:db8::1]",
+    "[2002:7f00:0001::1]", "[64:ff9b::7f00:1]", "[64:ff9b:1::7f00:1]",
+  ]) assert.equal(isPrivateOrBlockedHost(host), true, host);
+  for (const host of ["8.8.8.8", "example.test", "[2606:4700:4700::1111]"]) assert.equal(isPrivateOrBlockedHost(host), false, host);
+});
 
 test("stripHtmlToText removes scripts/styles and preserves paragraphs", () => {
   const html = "<html><head><style>body{color:red}</style></head><body><h1>Erebus</h1><script>alert(1)</script><p>Edge &amp; WASM</p></body></html>";

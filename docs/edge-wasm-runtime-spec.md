@@ -60,7 +60,7 @@ Erebus 当前的核心架构是 **Zero-VPS Autonomous Personal Agent on the Edge
 
 ### 1.3 验证状态与复现
 
-- **Shell WASM**：Zig 0.17 编译 `src/edge-shell.zig` 为约 6.8 KB freestanding module，Node WASM tests 覆盖 fetch、VFS get/put yield、过滤、引号、管道顺序、路径穿越及 source 后直接使用 `head`。host dispatcher mocks 验证 SQLite/R2 路由及错误传播。线上 DO 工具链已通过 public fetch → R2 put → R2 get 端到端 smoke test。
+- **Shell WASM**：Zig 0.17 编译 `src/edge-shell.zig` 为约 6.8 KB freestanding module，Node WASM tests 覆盖 fetch、VFS get/put/list/delete yield、过滤、引号、管道顺序和路径穿越。host dispatcher mocks 验证错误 ABI。线上 DO 工具链已通过 public fetch → R2 put → R2 get 端到端 smoke test。
 - **CDP**：mock page-level protocol 和 Browser Run binding tests 覆盖命令、target 选择、截图附件、同轮复用、关闭和错误清理。独立 CDP probe 已验证本机 page target 协议往返。线上 Browser Run binding 已通过真实 Worker 导航公开页面、获取标题与快照并关闭 session 的 smoke test。
 - **尚未验证**：`custom-cdp` 尚无真实第三方 page-level endpoint smoke test；DNS rebinding/浏览器子资源 SSRF 对抗验证也未做。Browserless/Browserbase 已从本期范围暂缓。Cloudflare Browser Run 和真实 R2 binding 已在线上 DO 运行路径验证。曾尝试本地 Vite Worker remote bindings，但 R2 proxy 返回 500、Browser Run WebSocket upgrade 超时。
 
@@ -72,11 +72,11 @@ node --test experiments/edge-runtime/cdp-protocol-probe.test.mjs experiments/edg
 
 ### 1.4 当前实现边界
 
-Shell 当前仅支持 `fetch URL` 或 `cat /workspace|/r2/PATH`，后接可选 `grep [-i] TEXT`、`head [-n] N`，以及可选末尾重定向到 `/workspace|/r2/PATH`。WASM 为 6.7 KiB、初始内存 512 KiB、最大内存 2 MiB。`/workspace` 存 DO SQLite，最多 128 个文件、总计 2 MiB。`/r2` 使用按 agent shard 隔离的 key 前缀。单次 source 与输出上限 64 KiB，grep pattern 限 256 bytes。VFS 目前没有目录枚举、删除或过期策略，R2 对象需由 bucket lifecycle 或运维侧清理。尚无通用 POSIX shell 语法、变量展开、命令链、取消或 BusyBox applet。
+Shell 支持 `fetch URL` 或 `cat /workspace|/r2/PATH`，后接可选 `grep [-i] TEXT`、`head [-n] N`，以及可选末尾重定向到 `/workspace|/r2/PATH`；还支持 `ls /workspace|/r2/PREFIX/` 和 `rm /workspace|/r2/PATH`。列表最多显示 100 项或 32 KiB，可按前缀缩小范围。WASM 为 7.9 KiB、初始内存 512 KiB、最大内存 2 MiB。`/workspace` 存 DO SQLite，最多 128 个文件、总计 2 MiB。`/r2` 使用按 agent shard 隔离的 key 前缀。单次 source 与输出上限 64 KiB，grep pattern 限 256 bytes。R2 尚无自动过期策略，需在 bucket lifecycle 配置或依靠 `rm` 清理。尚无通用 POSIX shell 语法、变量展开、命令链、显式取消或 BusyBox applet。
 
-浏览器 adapter 在每个 agent turn 内复用一条 CDP 连接并在轮末关闭。Browser Run adapter 依据 2026-12-18 官方 binding API 文档并有 mock 测试。2026-12-20 在部署 Worker 上完成真实 Browser Run smoke test。普通本机 `cf dev` 的 Local Explorer 未列出 binding；remote dev proxy 下本地 Worker 的 CDP WebSocket/R2 请求失败，因此真实应用链路使用 Worker 部署验证。当前没有跨 turn 会话保活、cookie/session 管理、console/log 收集或截图归档。`browser_act` 的 `[eN]` 是按快照 DOM 顺序在动作时重新计算的索引，页面动态重排可能使旧 ref 指向别的元素；click 后也没有显式等待导航或页面状态变化。远端页面 host guard 和 CDP blocked URL 只能过滤常见私网目标，provider 还应提供 DNS 解析后的私网 egress 限制以覆盖 DNS rebinding。
+浏览器 adapter 在每个 agent turn 内复用一条 CDP 连接并在轮末关闭。Browser Run adapter 依据 2026-12-18 官方 binding API 文档并有 mock 测试。2026-12-20 在部署 Worker 上完成真实 Browser Run smoke test。普通本机 `cf dev` 的 Local Explorer 未列出 binding；remote dev proxy 下本地 Worker 的 CDP WebSocket/R2 请求失败，因此真实应用链路使用 Worker 部署验证。当前没有跨 turn 会话保活、cookie/session 管理、console/log 收集或截图归档。`browser_snapshot` 的元素 ref 现在带快照代次（`sN-eN`），`browser_act` 拒绝过期 ref，并检查引用节点仍连接于 DOM。click/press 可指定 0–5000 ms settle delay，但该 delay 不保证导航或 SPA 状态已完成。CDP Fetch guard 会逐个拦截并检查 HTTP(S) 子请求；DNS 解析后的私网目的地仍需 provider egress 规则才能可靠阻断 DNS rebinding。
 
-`browser_act` 暂只支持 `[eN]` 快照引用和 click/fill/type/press。`browser_eval` 可执行页面脚本，是高权限能力，不建议用于不可信页面。
+`browser_act` 当前支持版本化 ref `sN-eN`、click/fill/type/press 和可选 bounded settle delay。`browser_eval` 可执行页面脚本，现已默认关闭，并可在 `/admin` 对可信页面单独开启。
 
 ---
 
@@ -115,9 +115,9 @@ Shell 当前仅支持 `fetch URL` 或 `cat /workspace|/r2/PATH`，后接可选 `
 
 #### 当前原型 ABI
 
-当前的固定缓冲区原型导出 `shell_input_ptr/capacity`、`shell_yield_ptr/len`、`shell_response_ptr`、`shell_output_ptr/len`、`shell_start`、`shell_resume` 和 `shell_status`。状态值为 `0 DONE`、`1 YIELD_FETCH`、`2 YIELD_VFS_PUT`、`3 YIELD_VFS_GET`、`4 ERROR`。当前 payload 是 UTF-8 JSON，VFS 以规范化绝对路径描述。实例仅供一条命令执行，宿主每次执行都创建新 instance，故状态不会跨请求残留。
+当前的固定缓冲区原型导出 `shell_input_ptr/capacity`、`shell_yield_ptr/len`、`shell_response_ptr`、`shell_output_ptr/len`、`shell_error_code`、`shell_start`、`shell_resume` 和 `shell_status`。状态值为 `0 DONE`、`1 YIELD_FETCH`、`2 YIELD_VFS_PUT`、`3 YIELD_VFS_GET`、`4 ERROR`、`6 YIELD_VFS_LIST`、`7 YIELD_VFS_DELETE`。当前 payload 是 UTF-8 JSON，VFS 以规范化绝对路径描述。实例仅供一条命令执行，宿主每次执行都创建新 instance，故状态不会跨请求残留。
 
-`/workspace` 和 `/r2` 均通过 `vfs_get` / `vfs_put` payload 路由，TS host 负责存储。R2 key 会自动加 `shards/{agentId}/` 前缀。当前只返回 stdout 字节，不支持 stderr、退出码和命令取消。grep 使用 KMP 字符串匹配，pattern 限 256 bytes，以避免重复字符输入造成二次复杂度。
+`/workspace` 和 `/r2` 通过 `vfs_get` / `vfs_put` / `vfs_list` / `vfs_del` payload 路由，TS host 负责存储。R2 key 会自动加 `shards/{agentId}/` 前缀。host result 已提供 `{ stdout, stderr, exit_code, truncated }`，错误分类为语法/路径 `2`、资源上限 `3`、宿主 I/O `1`；当前硬上限触发错误而不返回部分内容，因此 `truncated` 保持 false。每条命令最多两个宿主操作（例如 get+put），最多一次网络 fetch。没有可中断同步 WASM 的取消机制或明确 CPU deadline。grep 使用 KMP 字符串匹配，pattern 限 256 bytes，以避免重复字符输入造成二次复杂度。
 
 #### 后续稳定 ABI 设计
 
@@ -236,16 +236,16 @@ fetch "$CSV_URL" | awk -F, '$3 > 100 {print $1, $3}' | sort -k2 -nr | head -n 10
 
 ### 4.1 当前实现
 
-当前浏览器工具由 `src/browser-cdp.ts` 实现，CDP 命令和 JSON-RPC 响应由 TypeScript adapter 处理，页面交互通过 Worker 原生 WebSocket 连接。它复用 `zpi-plugins/plugins/browser` 已验证过的交互模型（紧凑页面快照和 `[eN]` 元素引用），但目前没有复用或编译该插件的 Zig 源码。
+当前浏览器工具由 `src/browser-cdp.ts` 实现，CDP 命令和 JSON-RPC 响应由 TypeScript adapter 处理，页面交互通过 Worker 原生 WebSocket 连接。它复用 `zpi-plugins/plugins/browser` 已验证过的交互模型（紧凑页面快照和带代次的 `sN-eN` 元素引用），但目前没有复用或编译该插件的 Zig 源码。
 
-工具包含 `browser_open`、`browser_snapshot`、`browser_act`、`browser_screenshot`、`browser_eval` 和 `browser_close`。当前页面操作支持 click/fill/type/press。`browser_eval` 可执行页面脚本，只应对可信页面使用。截图返回 JPEG 图片附件，不在 R2 归档。
+工具包含 `browser_open`、`browser_snapshot`、`browser_act`、`browser_screenshot`、`browser_eval` 和 `browser_close`。`browser_act` 使用带快照代次的 `sN-eN` ref 并拒绝已过期的代次，click/press 支持可选 0–5000 ms settle delay。`browser_eval` 可执行页面脚本，默认不注册，需在 `/admin` 单独开启。截图返回 JPEG 图片附件，不在 R2 归档。
 
 ### 4.2 Provider 和连接生命周期
 
 配置支持两种入口：
 
 - `cf-browser-run` 使用 Cloudflare `BROWSER` binding 的 `launch({ targets: true })`，选择 page target，调用 `connectSession()`，并通过 session Fetcher 的 WebSocket upgrade 建立连接。
-- `custom-cdp` 连接配置的 page-level `wss://` URL。可在 `/admin` 设置，也可通过 Worker secret `CDP_WS_URL` 提供默认值。当前 `/admin` 保存的 URL 会写入 DO SQLite；endpoint query 若含 token，也会一并持久化。因此当前安全约定是凭证型 endpoint 只经 Worker secret 提供，禁止把带凭证 URL 粘贴到 `/admin`。后续应通过 UI 校验或拆分 secret 字段强制该约定。
+- `custom-cdp` 连接配置的 page-level `wss://` URL。可在 `/admin` 设置，也可通过 Worker secret `CDP_WS_URL` 提供默认值。`/admin` 会拒绝 query/hash，避免凭证型 endpoint 写入 DO SQLite；需要 query token 时必须使用 Worker secret。只支持单 page target WebSocket 与标准 CDP request/response 形状，不支持 browser-level endpoint、Target attach/sessionId 多路复用或自定义握手头。连接由 Worker 发起，provider 必须通过 DNS 和 egress 规则阻断私网及 metadata 目标。
 
 同一 agent turn 内复用 CDP 连接。turn 收尾时主动关闭 socket，并关闭 Browser Run session；不依赖 socket 或浏览器会话跨 DO invocation 保活。Browser Run 使用 5 分钟 inactivity keepAlive 作为异常清理兜底。自定义 endpoint 的连接和远程 session 生命周期由 provider 决定。
 
@@ -253,7 +253,7 @@ Browser Run 的目标选择和 session transport 有 mock binding 测试。2026-
 
 ### 4.3 安全边界
 
-`browser_open` 仅接受不带用户名/密码的 HTTP(S) URL，并拒绝常见 loopback、私网、link-local 和元数据主机。CDP endpoint 必须是无 URL 用户名/密码的公共 `wss://` URL。导航前配置 CDP `Network.setBlockedURLs` 作为第二层常见地址过滤。该规则不能识别 DNS 解析后的私网地址，也不能保证阻断浏览器内部所有重定向、子资源或非标准 IP 表示。
+`browser_open` 仅接受不带用户名/密码的 HTTP(S) URL，并拒绝 loopback、私网、link-local、保留 IPv4、特殊 IPv6、metadata 主机和常见非标准 IP 表示。CDP endpoint 必须是公共 `wss://` URL。目标校验在 Browser Run session 创建之前完成。导航前配置 `Network.setBlockedURLs` 和 CDP `Fetch.requestPaused` guard，逐条检查 HTTP(S) 子资源及重定向目标。规则不包含 DNS 解析后的目的地校验，也未证明能覆盖所有浏览器内部 scheme、下载、WebSocket 出站或 provider 特有请求。provider egress 规则仍是 DNS rebinding 的必要防线。
 
 这些字符串/IP 检查不能替代 provider 侧 DNS 解析后的 egress 限制，无法完整抵御 DNS rebinding 或所有 IPv6 表示形式。使用自定义 endpoint 时需确保 provider 自身实施私网和元数据地址阻断。页面脚本执行是高权限功能，恶意网页可能诱导模型执行具有副作用的代码。
 
@@ -300,16 +300,16 @@ export interface AgentConfig {
 }
 ```
 
-CDP endpoint 从 public config 响应中剔除。UI 密码字段为空时保留旧值。Provider URL query 中携带的短期凭证当前会写入 DO SQLite，应优先使用 Worker secret 或限权专用凭证。
+CDP endpoint 从 public config 响应中剔除。UI 的密码字段为空时保留旧值。`/admin` 拒绝 query/hash，带 query token 的 endpoint 只能通过 Worker secret `CDP_WS_URL` 注入，secret 不写入 DO SQLite。
 
 ### 5.2 注册给 `zpi-core.wasm` 的工具清单
 
 | 工具名 | 所属子系统 | 启用条件 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| `edge_sh` | 子系统一 | `edge_shell_enabled`（R2 目标另需 `EREBUS_R2` binding） | 当前支持 fetch/cat、grep/head 与可选 `/workspace` 或 `/r2` 重定向 |
+| `edge_sh` | 子系统一 | `edge_shell_enabled`（R2 目标另需 `EREBUS_R2` binding） | fetch/cat、grep/head、重定向、前缀 `ls` 和单文件 `rm` |
 | `browser_open` | 子系统三 | `browser_enabled` + Browser Run binding 或 page-level CDP endpoint | 导航公开 HTTP(S) URL，设视口并返回 URL、标题 |
-| `browser_snapshot` | 子系统三 | 同上 | 返回可见文本与 `[eN]` 交互元素列表 |
-| `browser_act` | 子系统三 | 同上 | 基于 `[eN]` 执行 click/fill/type/press |
+| `browser_snapshot` | 子系统三 | 同上 | 返回可见文本与 `sN-eN` 交互元素引用 |
+| `browser_act` | 子系统三 | 同上 | 基于当前代次 `sN-eN` 执行 click/fill/type/press |
 | `browser_screenshot` | 子系统三 | 同上 | 返回不超过 1.4 MB base64 的 JPEG 图片附件 |
 | `browser_eval` | 子系统三 | 同上 | 执行最多 4000 字符的页面表达式 |
 | `browser_close` | 子系统三 | 同上 | 轮中提前关闭当前 CDP socket 和 Browser Run session |
@@ -325,7 +325,7 @@ CREATE TABLE IF NOT EXISTS vfs_files (
 );
 ```
 
-CDP endpoint 当前保存在 `kv` 中的 AgentConfig JSON，不写入 `vfs_files`。公开 config/status API 会剔除 endpoint，但 `/admin` 保存的 query-string token 仍会存在 DO SQLite，应优先使用 Worker secret。
+不含 query/hash 的 CDP endpoint 可保存在 `kv` 中的 AgentConfig JSON，不写入 `vfs_files`。公开 config/status API 会剔除 endpoint。含 query token 的连接地址应通过 Worker secret `CDP_WS_URL` 提供。
 
 ---
 
@@ -333,14 +333,14 @@ CDP endpoint 当前保存在 `kv` 中的 AgentConfig JSON，不写入 `vfs_files
 
 ### Phase 1：Cloudflare Worker 中的 CDP provider 验证（实现与真实 Worker smoke test 完成）
 1. 已实现 `BROWSER` binding `launch({ targets: true })` → 选择 page target → `connectSession(sessionId, { targetId })` → session Fetcher WebSocket upgrade，并在轮末关闭 session。
-2. 已实现 `/admin` provider 选择，支持 CF Browser Run 和直连 page-level CDP WebSocket。CDP 协议层用 mocked binding/socket 覆盖了导航、DOM、交互、截图及资源清理。
+2. 已实现 `/admin` provider 选择，支持 CF Browser Run 和直连 page-level CDP WebSocket。CDP 协议层用 mocked binding/socket 覆盖了导航、DOM、交互、截图及资源清理。带凭证 query 的 endpoint 由 Worker secret `CDP_WS_URL` 提供。
 3. **已验收**：2026-12-20 真实 Worker 完成 Browser Run session 创建、page target CDP upgrade、公开页面导航、快照和轮末关闭。另通过 Cloudflare CLI 独立确认账户可创建/关闭 Browser Run session。第三方 provider 尚未验收。
 
 ### Phase 2：纯 Zig Shell + VFS（最小纵切已完成）
 1. 已有 `fetch` / `cat` → 可选 `grep -i` / `head` → 可选写入 `/workspace` 或 `/r2` 的有序管道 parser。
-2. 已落地 `vfs_files`、每 agent 128 文件 / 2 MiB 限额、可选 `EREBUS_R2` binding 和 `edge_sh` 工具。
-3. **已覆盖**：WASM yield cycle、SQLite VFS get/put payload、路径穿越和语法注入拒绝、fetch 重定向安全和字节上限。
-4. **已验收**：部署 Worker 中通过 `edge_sh` 执行公开 fetch、写入 R2、再读回文件。smoke object 已删除，Shell 配置恢复关闭。尚待扩展 builtin 与解析器，加入进程退出码/错误流/取消/总 CPU 预算。
+2. 已落地 `vfs_files`、每 agent 128 文件 / 2 MiB 限额、可选 `EREBUS_R2` binding 和 `edge_sh` 工具。R2 支持前缀列举（100 项上限）和单对象删除。
+3. **已覆盖**：WASM yield cycle、SQLite VFS get/put/list/delete payload、路径穿越和语法注入拒绝、fetch 重定向安全和字节上限。宿主 ABI 返回 stdout/stderr/exit_code/truncated，并限制每条命令最多两个 host operations。
+4. **已验收**：部署 Worker 中通过 `edge_sh` 执行公开 fetch、写入 R2、再读回文件。smoke object 已删除，Shell 配置恢复关闭。显式取消和 CPU deadline 仍未实现。
 
 ### Phase 3：BusyBox WASI 双模块增强
 1. 先构建并运行一个裁剪 BusyBox applet，验证目标 WASI ABI、启动方式、体积和真实 syscall 需求，再决定是否发布。
@@ -355,13 +355,12 @@ CDP endpoint 当前保存在 `kv` 中的 AgentConfig JSON，不写入 `vfs_files
 
 ## 7. 待决问题（Open Questions）
 
-1. **`custom-cdp` 凭证保管**：当前 `/admin` 保存 URL 到 DO SQLite，query token 会随之落盘。需决定并实现硬性防护，优先禁止含凭证 query 的 UI URL，只允许 Worker secret；或引入独立 secret binding 字段。
-2. **`custom-cdp` 连接契约**：明确要求 page-level CDP WebSocket、支持的 Chrome/CDP 版本，以及握手认证方式；增加真实 custom endpoint smoke test（连接、导航、snapshot、screenshot、关闭）。Browserless/Browserbase browser-level endpoint 明确不在当前范围。
-3. **本地浏览器路线**：确认“本地”指本地开发环境、通过安全隧道暴露的 page CDP，还是出站 MCP。云端 Worker 不能直连开发机 localhost，三种路线的认证、网络方向和登录态处理不同。
-4. **浏览器动作稳健性**：给 `[eN]` ref 定义有效期或快照标识，避免 DOM 变更后索引漂移；为 click/press 增加可配置的导航/状态等待与超时语义。
-5. **浏览器 SSRF 防护**：评估页面重定向、子资源、DNS rebinding、IPv6 和非标准 IP 表示；明确最终依赖 provider egress guard 的范围和自定义 provider 的安全要求。
-6. **高权限页面脚本**：决定 `browser_eval` 是否保留为默认工具，还是仅在 admin 开启后注册，并定义面对网页 prompt injection 时的操作策略。
-7. **BusyBox 体积与运行时**：若启动 Phase 3，再核实 WASI ABI、包体、WASM 动态加载和 CPU/memory 预算。
-8. **R2 对象治理**：当前没有 Shell `ls`/`rm` 或自动过期，明确对象保留期、生命周期策略和用户删除入口。
-9. **Shell 结果 ABI**：定义 stdout/stderr、错误类别、截断标记和 exit code；设计取消/CPU deadline 与 R2/fetch 子请求精确计数。
-10. **产物同步**：若未来新增独立 BusyBox 或 Zig browser WASM 产物，再增加来源和 SHA-256 校验。
+1. **`custom-cdp` 真实验收**：契约已限定公共 page-level `wss://` WebSocket、Worker 发起连接、标准单目标 CDP 消息；凭证 query 只允许 Worker secret。仍缺一个真实 custom endpoint 的连接、导航、snapshot、screenshot 和关闭 smoke test。当前只对 Browser Run 有真实线上验收。Browserless/Browserbase browser-level endpoint 不在范围。
+2. **本地浏览器路线**：当前决定云端 Worker 不直连开发机 localhost 或内网。若需本机登录态，后续评估出站 MCP 或用户自建的安全隧道，并单独限定可访问网段和认证。
+3. **浏览器动作稳健性**：已有版本化 ref、detached node 检查和 click/press settle delay；仍需用真实页面覆盖 full navigation、SPA transition、弹窗和多 frame 行为，并决定是否加显式 wait-for-navigation/state 工具。
+4. **浏览器 SSRF 剩余风险**：已强化 DNS 前的 IPv4/IPv6/保留地址判断、子请求 Fetch guard 和无效导航的早期拒绝。尚需真实 provider egress 验收，以及 DNS rebinding、下载和 WebSocket 出站对抗测试。浏览器进程最终连接 IP 由 provider 控制。
+5. **高权限页面副作用**：`browser_eval` 默认关闭并可由 `/admin` 单独启用。当前没有逐次人类确认 UI，启用后工具调用可在页面输入、点击或提交表单。仍需在 agent policy 中明确 prompt injection 处理原则和信任边界。
+6. **R2 对象保留**：Shell 已提供按 agent 前缀列举和单对象删除，列表上限 100。尚未配置 bucket 生命周期，也未决定自动保留期。R2 binding 本身不提供本项目的全 agent 总容量配额。
+7. **Shell 取消与 CPU deadline**：host 结果已包含 stdout、stderr、exit code 和 truncated 字段，资源超限有独立代码。每条 Shell 命令最多两个 host operations、最多一次 fetch。同步 WASM 运行没有中途取消，且当前未单独测量 CPU deadline。
+8. **BusyBox 体积与运行时**：若启动 Phase 3，再核实 WASI ABI、包体、WASM 动态加载和 CPU/memory 预算。
+9. **产物同步**：CI 现在在 typecheck 前构建 Zig shell WASM。当前没有独立 BusyBox 或 Zig browser WASM 产物；若引入新二进制，再增加来源和 SHA-256 校验。

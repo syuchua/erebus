@@ -1,29 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BrowserCdpSession, browserTool } from "../src/browser-cdp.ts";
+import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "../src/browser-cdp.ts";
 
 class MockWebSocket extends EventTarget {
   static OPEN = 1;
   static count = 0;
+  static last;
+  static eventDuringFetchEnable = false;
   readyState = 1;
   constructor(url) {
     super();
     MockWebSocket.count++;
     this.url = String(url);
+    this.sent = [];
+    MockWebSocket.last = this;
     queueMicrotask(() => this.dispatchEvent(new Event("open")));
   }
   accept() { this.readyState = 1; }
   send(raw) {
     const packet = JSON.parse(raw);
+    this.sent.push(packet);
+    if (packet.method === "Fetch.enable" && MockWebSocket.eventDuringFetchEnable) {
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ method: "Fetch.requestPaused", params: { requestId: "early-private", request: { url: "http://127.0.0.1/private" } } }) })));
+    }
     let result = {};
     if (packet.method === "Runtime.evaluate") {
       const expression = packet.params.expression;
       const value = expression === "document.readyState" ? "complete"
+        : expression.includes("snapshot_id:")
+        ? JSON.stringify({ snapshot_id: expression.match(/snapshot_id:'(s\d+)'/)?.[1] || "s1", url: "https://example.test/", title: "Fixture", text: "Hello", elements: [{ ref: expression.match(/snapshot_id:'(s\d+)'/)?.[1] + "-e1", tag: "BUTTON", text: "Go" }] })
+        : expression.includes("location.href,title:document.title") ? JSON.stringify({ url: "https://example.test/", title: "Fixture" })
         : expression.includes("(()=>") ? "ok"
-        : expression.includes("document.title")
-        ? expression.includes("querySelectorAll") ? JSON.stringify({ title: "Fixture", text: "Hello", elements: [{ ref: "e1", tag: "BUTTON", text: "Go" }] }) : JSON.stringify({ url: "https://example.test/", title: "Fixture" })
         : expression.startsWith("2+") ? 4
-          : expression.includes("querySelectorAll") ? JSON.stringify({ title: "Fixture", text: "Hello", elements: [{ ref: "e1", tag: "BUTTON", text: "Go" }] })
             : expression.includes("element not found") || expression.includes("unsupported action") ? "ok"
             : "ok";
       result = { result: { type: typeof value, value } };
@@ -45,8 +53,13 @@ test("CDP adapter drives page operations over page-level WebSocket", async () =>
       browserTool(endpoint, "browser_snapshot", {}, session),
     ]);
     assert.match(opened.output, /Fixture/);
-    assert.match(snapshot.output, /\"e1\"/);
-    assert.equal((await browserTool(endpoint, "browser_act", { action: "click", ref: "e1" }, session)).output, "ok");
+    const snapshotData = JSON.parse(snapshot.output);
+    assert.equal(snapshotData.elements[0].ref, "s1-e1");
+    assert.equal((await browserTool(endpoint, "browser_act", { action: "click", ref: "s1-e1", wait_ms: 20 }, session)).output, "ok (waited 20 ms)");
+    await browserTool(endpoint, "browser_snapshot", {}, session);
+    const staleRef = await browserTool(endpoint, "browser_act", { action: "click", ref: "s1-e1" }, session);
+    assert.equal(staleRef.is_error, true);
+    assert.match(staleRef.output, /stale or invalid/);
     const screenshot = await browserTool(endpoint, "browser_screenshot", {}, session);
     assert.equal(screenshot.images?.[0]?.mime_type, "image/jpeg");
     assert.equal(screenshot.images?.[0]?.data, "anVwZWc=");
@@ -63,6 +76,49 @@ test("CDP adapter rejects private or non-TLS connection endpoints", async () => 
   assert.match((await browserTool("wss://127.0.0.1/devtools/page/1", "browser_snapshot", {})).output, /public wss/);
   assert.match((await browserTool("wss://[::ffff:7f00:1]/devtools/page/1", "browser_snapshot", {})).output, /public wss/);
   assert.match((await browserTool("ws://browser.example.test/devtools/page/1", "browser_snapshot", {})).output, /public wss/);
+});
+
+test("admin endpoint policy rejects query credentials while Worker secrets may carry them", () => {
+  assert.equal(validateCdpEndpoint("wss://browser.example.test/devtools/page/1", { allowQuery: false }), "wss://browser.example.test/devtools/page/1");
+  assert.throws(() => validateCdpEndpoint("wss://browser.example.test/devtools/page/1?token=secret", { allowQuery: false }), /Worker secret CDP_WS_URL/);
+  assert.equal(validateCdpEndpoint("wss://browser.example.test/devtools/page/1?token=secret"), "wss://browser.example.test/devtools/page/1?token=secret");
+});
+
+test("page request guard rejects private subresource URLs and continues public URLs", async () => {
+  const previous = globalThis.WebSocket;
+  globalThis.WebSocket = MockWebSocket;
+  try {
+    const session = new BrowserCdpSession();
+    const endpoint = "wss://browser.example.test/devtools/page/guard";
+    await browserTool(endpoint, "browser_open", { url: "https://example.test/" }, session);
+    const socket = MockWebSocket.last;
+    const event = (requestId, url) => socket.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({ method: "Fetch.requestPaused", params: { requestId, request: { url } } }),
+    }));
+    event("private-1", "http://127.0.0.1/admin");
+    event("public-1", "https://cdn.example.test/app.js");
+    event("private-ws", "wss://[::1]/socket");
+    event("public-ws", "wss://socket.example.test/socket");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(socket.sent.some((packet) => packet.method === "Fetch.failRequest" && packet.params.requestId === "private-1"));
+    assert.ok(socket.sent.some((packet) => packet.method === "Fetch.continueRequest" && packet.params.requestId === "public-1"));
+    assert.ok(socket.sent.some((packet) => packet.method === "Fetch.failRequest" && packet.params.requestId === "private-ws"));
+    assert.ok(socket.sent.some((packet) => packet.method === "Fetch.continueRequest" && packet.params.requestId === "public-ws"));
+    await session.close();
+  } finally { globalThis.WebSocket = previous; }
+});
+
+test("page request guard is listening before Fetch interception is enabled", async () => {
+  const previous = globalThis.WebSocket;
+  globalThis.WebSocket = MockWebSocket;
+  MockWebSocket.eventDuringFetchEnable = true;
+  try {
+    await browserTool("wss://browser.example.test/devtools/page/early", "browser_open", { url: "https://example.test/" });
+    assert.ok(MockWebSocket.last.sent.some((packet) => packet.method === "Fetch.failRequest" && packet.params.requestId === "early-private"));
+  } finally {
+    MockWebSocket.eventDuringFetchEnable = false;
+    globalThis.WebSocket = previous;
+  }
 });
 
 test("Cloudflare Browser Run binding acquires, targets, reuses, and closes a native session", async () => {
@@ -113,6 +169,17 @@ test("Browser Run creates a page when the launched session has no page target", 
     await session.close();
     assert.deepEqual(calls.at(-1), ["close", "empty-session"]);
   } finally { globalThis.WebSocket = previous; }
+});
+
+test("browser_open rejects an unsafe URL before launching Browser Run", async () => {
+  let launches = 0;
+  const binding = {
+    launch: async () => { launches++; return { sessionId: "should-not-launch", targets: [] }; },
+  };
+  const result = await browserTool("", "browser_open", { url: "http://127.0.0.1/admin" }, undefined, binding);
+  assert.equal(result.is_error, true);
+  assert.match(result.output, /Refused private\/internal host/);
+  assert.equal(launches, 0);
 });
 
 test("Browser Run sessions are closed when CDP WebSocket setup fails", async () => {

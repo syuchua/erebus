@@ -51,6 +51,25 @@ test("edge shell permits head directly after the source", () => {
   });
 });
 
+test("edge shell exposes bounded VFS list and delete yields", () => {
+  const { exports: e } = new WebAssembly.Instance(wasm);
+  const enc = new TextEncoder(); const dec = new TextDecoder();
+  const list = enc.encode("ls /r2/reports/");
+  new Uint8Array(e.memory.buffer, e.shell_input_ptr(), list.length).set(list);
+  assert.equal(e.shell_start(e.shell_input_ptr(), list.length), 6);
+  assert.deepEqual(JSON.parse(dec.decode(new Uint8Array(e.memory.buffer, e.shell_yield_ptr(), e.shell_yield_len()))), { op: "vfs_list", path: "/r2/reports/" });
+  const items = enc.encode("/r2/reports/a.txt\n/r2/reports/b.txt\n");
+  new Uint8Array(e.memory.buffer, e.shell_response_ptr(), items.length).set(items);
+  assert.equal(e.shell_resume(e.shell_response_ptr(), items.length), 0);
+  assert.equal(dec.decode(new Uint8Array(e.memory.buffer, e.shell_output_ptr(), e.shell_output_len())), "/r2/reports/a.txt\n/r2/reports/b.txt\n");
+
+  const remove = enc.encode("rm /r2/reports/a.txt");
+  new Uint8Array(e.memory.buffer, e.shell_input_ptr(), remove.length).set(remove);
+  assert.equal(e.shell_start(e.shell_input_ptr(), remove.length), 7);
+  assert.deepEqual(JSON.parse(dec.decode(new Uint8Array(e.memory.buffer, e.shell_yield_ptr(), e.shell_yield_len()))), { op: "vfs_del", path: "/r2/reports/a.txt" });
+  assert.equal(e.shell_resume(e.shell_response_ptr(), 0), 0);
+});
+
 test("edge shell rejects unsupported stage order and pipeline injection", () => {
   const { exports: e } = new WebAssembly.Instance(wasm);
   const enc = new TextEncoder();
@@ -60,6 +79,8 @@ test("edge shell rejects unsupported stage order and pipeline injection", () => 
     "cat /workspace/a > /r2/out | head 2",
     "cat /workspace/a; rm -rf /",
     "cat /workspace/a > /workspace/../../secret",
+    "ls /workspace/../",
+    "rm /workspace/../secret",
   ]) {
     const bytes = enc.encode(command);
     new Uint8Array(e.memory.buffer, e.shell_input_ptr(), bytes.length).set(bytes);

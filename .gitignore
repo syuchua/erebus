@@ -8,4 +8,5 @@ dist/
 src/vendor/zpi-core.wasm
 src/vendor/zpi-core.mjs
 src/vendor/zpi-core.d.mts
+src/vendor/edge-shell.wasm
 .DS_Store

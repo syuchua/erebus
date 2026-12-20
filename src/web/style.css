@@ -818,6 +818,12 @@ kbd {
   font-size: 11px;
   color: var(--muted);
 }
+.field-hint {
+  margin: 2px 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
 
 input[type="text"],
 input[type="url"],

@@ -12,26 +12,59 @@ const BLOCKED_HOSTS = new Set([
 ]);
 
 export function isPrivateOrBlockedHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || BLOCKED_HOSTS.has(h) || h.endsWith(".local") || h.endsWith(".internal")) return true;
-  if (h === "::" || h === "::1" || h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")) return true;
-  const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
-  if (mappedV4 && isPrivateOrBlockedHost(mappedV4[1])) return true;
-  const mappedV4Hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
-  if (mappedV4Hex) {
-    const high = Number.parseInt(mappedV4Hex[1], 16);
-    const low = Number.parseInt(mappedV4Hex[2], 16);
-    if (isPrivateOrBlockedHost(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`)) return true;
-  }
+  let h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  // URL canonicalizes legacy numeric IPv4 forms such as 127.1 and octal input.
+  try {
+    const canonical = new URL(`http://${h.includes(":") ? `[${h}]` : h}`).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    h = canonical;
+  } catch { return true; }
+  if (!h || BLOCKED_HOSTS.has(h) || h.endsWith(".local") || h.endsWith(".localhost") || h.endsWith(".internal")) return true;
+  const ipv4Blocked = (value: string): boolean => {
+    const parts = value.split(".");
+    if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
+    const [a, b, c] = parts.map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || a === 169 && b === 254 ||
+      a === 172 && b >= 16 && b <= 31 || a === 192 && (b === 168 || b === 0 || b === 88 && c === 99 || b === 0 && c === 2) ||
+      a === 192 && b === 88 && c === 99 || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113 ||
+      a === 100 && b >= 64 && b <= 127;
+  };
+  if (ipv4Blocked(h)) return true;
+  if (!h.includes(":")) return false;
 
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  // Parse IPv6 literals into eight groups so compressed, mapped, and embedded
+  // dotted-decimal spellings receive the same policy as their expanded form.
+  let address = h;
+  if (address.includes(".")) {
+    const lastColon = address.lastIndexOf(":");
+    const tail = address.slice(lastColon + 1);
+    if (!ipv4Blocked(tail) && !/^\d+\.\d+\.\d+\.\d+$/.test(tail)) return true;
+    const octets = tail.split(".").map(Number);
+    address = `${address.slice(0, lastColon)}:${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) return true;
+  const parseSide = (side: string) => side ? side.split(":").map((part) => /^[0-9a-f]{1,4}$/.test(part) ? Number.parseInt(part, 16) : NaN) : [];
+  const left = parseSide(halves[0]); const right = halves.length === 2 ? parseSide(halves[1]) : [];
+  const missing = 8 - left.length - right.length;
+  if ([...left, ...right].some(Number.isNaN) || (halves.length === 1 ? missing !== 0 : missing < 1)) return true;
+  const groups = [...left, ...Array(Math.max(0, missing)).fill(0), ...right];
+  if (groups.length !== 8) return true;
+  const allZeroPrefix = groups.slice(0, 5).every((part) => part === 0);
+  if (groups.every((part) => part === 0) || groups.slice(0, 7).every((part) => part === 0) && groups[7] === 1 ||
+      (groups[0] & 0xfe00) === 0xfc00 /* fc00::/7 unique-local */ || (groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0 /* link/site-local */ ||
+      (groups[0] & 0xff00) === 0xff00 /* multicast */ || groups[0] === 0x2001 && groups[1] === 0x0db8 /* documentation */ ||
+      groups[0] === 0x2001 && groups[1] === 0 /* Teredo */) return true;
+  if ((allZeroPrefix && groups[5] === 0xffff) || allZeroPrefix) {
+    const embedded = `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}`;
+    if (ipv4Blocked(embedded)) return true;
+  }
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && (groups[2] === 0 || groups[2] === 1)) {
+    const embedded = `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}`;
+    if (ipv4Blocked(embedded)) return true;
+  }
+  if (groups[0] === 0x2002) {
+    const embedded = `${groups[1] >> 8}.${groups[1] & 255}.${groups[2] >> 8}.${groups[2] & 255}`;
+    if (ipv4Blocked(embedded)) return true;
   }
   return false;
 }

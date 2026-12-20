@@ -395,6 +395,7 @@ async function refreshStatus() {
       $("cfgTgChat").value = st.config.telegram_chat_id || "";
       $("cfgShellEnabled").value = String(Boolean(st.config.edge_shell_enabled));
       $("cfgBrowserEnabled").value = String(Boolean(st.config.browser_enabled));
+      $("cfgBrowserEvalEnabled").value = String(Boolean(st.config.browser_eval_enabled));
       $("cfgBrowserProvider").value = st.config.browser_provider || "cf-browser-run";
       $("cfgCdpHint").textContent = st.config.has_browser_cdp_ws_url ? "(saved, never returned)" : "(not set)";
     }
@@ -1693,6 +1694,7 @@ function wireEvents() {
       telegram_chat_id: $("cfgTgChat").value.trim(),
       edge_shell_enabled: $("cfgShellEnabled").value === "true",
       browser_enabled: $("cfgBrowserEnabled").value === "true",
+      browser_eval_enabled: $("cfgBrowserEvalEnabled").value === "true",
       browser_provider: $("cfgBrowserProvider").value,
     };
     const keyVal = $("cfgApiKey").value.trim();

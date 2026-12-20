@@ -43,6 +43,7 @@ export interface AgentConfig {
   telegram_chat_id: string;
   edge_shell_enabled?: boolean;
   browser_enabled?: boolean;
+  browser_eval_enabled?: boolean;
   browser_provider?: "cf-browser-run" | "custom-cdp";
   browser_cdp_ws_url?: string;
 }

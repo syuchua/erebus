@@ -10,7 +10,7 @@ import {
 } from "./vendor/zpi-core.mjs";
 import { getWasmRuntime } from "./wasm-loader.ts";
 import { safeEdgeWebFetch } from "./web-fetch.ts";
-import { BrowserCdpSession, browserTool } from "./browser-cdp.ts";
+import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "./browser-cdp.ts";
 import { runEdgeShellWasm } from "./edge-shell-host.ts";
 import edgeShellWasm from "./vendor/edge-shell.wasm";
 import { sendTelegramMessage } from "./telegram.ts";
@@ -132,7 +132,7 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
   },
   {
     name: "edge_sh",
-    description: "Run a restricted Zig/WASM shell command. Supports fetch URL or cat /workspace|/r2/PATH with optional | grep [-i] TEXT, | head [-n] N, and > /workspace|/r2/PATH. Network access is public HTTP(S) only.",
+    description: "Run a restricted Zig/WASM shell. Supports fetch/cat with optional grep/head and VFS redirection, ls /workspace|/r2/PREFIX/, and rm /workspace|/r2/PATH. Listings are capped at 100 entries per call. Network access is public HTTP(S) only.",
     parameters: { type: "object", properties: { command: { type: "string", maxLength: 4096 } }, required: ["command"], additionalProperties: false },
   },
   {
@@ -141,7 +141,7 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
     parameters: { type: "object", properties: { url: { type: "string" }, viewport: { type: "object", properties: { width: { type: "integer" }, height: { type: "integer" } } } }, required: ["url"], additionalProperties: false },
   },
   { name: "browser_snapshot", description: "Return a compact page text and interactive element snapshot from the configured CDP browser.", parameters: { type: "object", properties: {}, additionalProperties: false } },
-  { name: "browser_act", description: "Act on an element ref from browser_snapshot. Supported actions are click, fill, type, and press.", parameters: { type: "object", properties: { action: { type: "string", enum: ["click", "fill", "type", "press"] }, ref: { type: "string" }, value: { type: "string" } }, required: ["action", "ref"], additionalProperties: false } },
+  { name: "browser_act", description: "Act on an exact ref from the most recent browser_snapshot (format sN-eN). Stale snapshot refs are rejected. Supported actions are click, fill, type, press. For click/press, optional wait_ms adds a bounded post-action settle delay (0–5000 ms).", parameters: { type: "object", properties: { action: { type: "string", enum: ["click", "fill", "type", "press"] }, ref: { type: "string" }, value: { type: "string" }, wait_ms: { type: "integer", minimum: 0, maximum: 5000 } }, required: ["action", "ref"], additionalProperties: false } },
   { name: "browser_screenshot", description: "Capture the current page viewport as JPEG data for visual inspection.", parameters: { type: "object", properties: {}, additionalProperties: false } },
   { name: "browser_close", description: "Close the current remote browser CDP connection.", parameters: { type: "object", properties: {}, additionalProperties: false } },
   { name: "browser_eval", description: "Evaluate a JavaScript expression in the current remote page. Use only for trusted pages and necessary inspection.", parameters: { type: "object", properties: { expression: { type: "string", maxLength: 4000 } }, required: ["expression"], additionalProperties: false } },
@@ -506,12 +506,24 @@ export class ErebusAgent extends DurableObject<Env> {
       telegram_chat_id: this.env.TELEGRAM_ALLOWED_CHAT_ID || "",
       edge_shell_enabled: false,
       browser_enabled: Boolean(this.env.BROWSER || this.env.CDP_WS_URL),
+      browser_eval_enabled: false,
       browser_provider: this.env.CDP_WS_URL && !this.env.BROWSER ? "custom-cdp" : "cf-browser-run",
       browser_cdp_ws_url: this.env.CDP_WS_URL || "",
     };
     if (!raw) return defaults;
     try {
       const parsed = JSON.parse(raw) as Partial<AgentConfig>;
+      let storedCdpUrl = parsed.browser_cdp_ws_url ?? "";
+      if (storedCdpUrl) {
+        try {
+          validateCdpEndpoint(storedCdpUrl, { allowQuery: false });
+        } catch {
+          // Migrate old or malformed UI values out of DO SQLite. Secret-backed env values remain separate.
+          storedCdpUrl = "";
+          parsed.browser_cdp_ws_url = "";
+          this.setKv("config", JSON.stringify(parsed));
+        }
+      }
       const provider = parsed.provider || defaults.provider;
       const preset = parsed.soul_preset || defaults.soul_preset;
       const rawSteps = Number(parsed.max_steps);
@@ -529,8 +541,9 @@ export class ErebusAgent extends DurableObject<Env> {
         telegram_chat_id: parsed.telegram_chat_id ?? defaults.telegram_chat_id,
         edge_shell_enabled: parsed.edge_shell_enabled === true,
         browser_enabled: parsed.browser_enabled === true || (parsed.browser_enabled === undefined && defaults.browser_enabled),
+        browser_eval_enabled: parsed.browser_eval_enabled === true,
         browser_provider: parsed.browser_provider === "custom-cdp" ? "custom-cdp" : (parsed.browser_provider === "cf-browser-run" ? "cf-browser-run" : defaults.browser_provider),
-        browser_cdp_ws_url: parsed.browser_cdp_ws_url ?? defaults.browser_cdp_ws_url,
+        browser_cdp_ws_url: storedCdpUrl || defaults.browser_cdp_ws_url,
       };
     } catch {
       return defaults;
@@ -603,7 +616,7 @@ export class ErebusAgent extends DurableObject<Env> {
       thinking_level: cfg.thinking_level,
       context_mode: cfg.context_mode,
       compaction: { enabled: true, reserve_tokens: 16384, keep_recent_tokens: 20000 },
-      tools: BUILTIN_TOOLS,
+      tools: BUILTIN_TOOLS.filter((tool) => tool.name !== "browser_eval" || cfg.browser_eval_enabled),
     });
 
     const snap = this.loadSnapshot();
@@ -795,6 +808,7 @@ export class ErebusAgent extends DurableObject<Env> {
       case "browser_open": case "browser_snapshot": case "browser_act": case "browser_screenshot": case "browser_eval": case "browser_close": {
         const cfg = this.loadConfig();
         if (!cfg.browser_enabled) return { output: "Browser tools are disabled in configuration", is_error: true };
+        if (call.name === "browser_eval" && !cfg.browser_eval_enabled) return { output: "browser_eval is disabled. Enable it in /admin only for trusted pages.", is_error: true };
         const endpoint = cfg.browser_cdp_ws_url || this.env.CDP_WS_URL || "";
         const browserBinding = cfg.browser_provider === "cf-browser-run" ? this.env.BROWSER : undefined;
         if (!browserBinding && !endpoint) return { output: "Browser Run binding unavailable. Choose custom-cdp and configure a CDP WebSocket URL, or deploy with the BROWSER binding.", is_error: true };
@@ -822,6 +836,8 @@ export class ErebusAgent extends DurableObject<Env> {
         },
         vfsGet: (path) => this.readShellVfs(path),
         vfsPut: (path, bytes) => this.writeShellVfs(path, bytes),
+        vfsList: (path) => this.listShellVfs(path),
+        vfsDelete: (path) => this.deleteShellVfs(path),
       }, this.edgeShellModule);
     } catch (error) { return { output: error instanceof Error ? error.message : String(error), is_error: true }; }
   }
@@ -867,6 +883,50 @@ export class ErebusAgent extends DurableObject<Env> {
     if (path.startsWith("/r2/")) {
       if (!this.env.EREBUS_R2) throw new Error("R2 VFS is unavailable. Configure EREBUS_R2_BUCKET.");
       await this.env.EREBUS_R2.put(this.shellR2Key(path), bytes, { httpMetadata: { contentType: "text/plain; charset=utf-8" } });
+      return;
+    }
+    throw new Error(`Unsupported VFS path: ${path}`);
+  }
+
+  private async listShellVfs(path: string): Promise<string> {
+    let entries: string[];
+    let truncated = false;
+    if (path.startsWith("/workspace/")) {
+      const all = this.sql.exec<{ path: string }>("SELECT path FROM vfs_files ORDER BY path").toArray()
+        .map((row) => row.path).filter((candidate) => candidate.startsWith(path));
+      entries = all.slice(0, 100);
+      truncated = all.length > 100;
+    } else if (path.startsWith("/r2/")) {
+      if (!this.env.EREBUS_R2) throw new Error("R2 VFS is unavailable. Configure EREBUS_R2_BUCKET.");
+      const result = await this.env.EREBUS_R2.list({ prefix: this.shellR2Key(path), limit: 101 });
+      entries = result.objects.slice(0, 100).map((object) => `/r2/${object.key.slice(`shards/${this.getAgentId()}/`.length)}`);
+      truncated = result.truncated || result.objects.length > 100;
+    } else throw new Error(`Unsupported VFS path: ${path}`);
+    const encoder = new TextEncoder();
+    const maxListingBytes = 32 * 1024;
+    const visible: string[] = [];
+    let visibleBytes = 0;
+    for (const entry of entries) {
+      const entryBytes = encoder.encode(`${entry}\n`).byteLength;
+      if (visibleBytes + entryBytes > maxListingBytes) { truncated = true; break; }
+      visible.push(entry);
+      visibleBytes += entryBytes;
+    }
+    const note = truncated ? "[listing truncated; narrow the prefix]\n" : "";
+    return `${visible.join("\n")}${visible.length ? "\n" : ""}${note}`;
+  }
+
+  private async deleteShellVfs(path: string): Promise<void> {
+    if (path.startsWith("/workspace/")) {
+      const result = this.sql.exec("DELETE FROM vfs_files WHERE path = ?", path);
+      if (result.rowsWritten === 0) throw new Error(`VFS file not found: ${path}`);
+      return;
+    }
+    if (path.startsWith("/r2/")) {
+      if (!this.env.EREBUS_R2) throw new Error("R2 VFS is unavailable. Configure EREBUS_R2_BUCKET.");
+      const key = this.shellR2Key(path);
+      if (!await this.env.EREBUS_R2.head(key)) throw new Error(`VFS file not found: ${path}`);
+      await this.env.EREBUS_R2.delete(key);
       return;
     }
     throw new Error(`Unsupported VFS path: ${path}`);
@@ -1494,6 +1554,9 @@ export class ErebusAgent extends DurableObject<Env> {
   }
 
   async updateConfig(patch: Partial<AgentConfig>, revisionNote = ""): Promise<PublicAgentConfig> {
+    if (patch.browser_cdp_ws_url?.trim()) {
+      validateCdpEndpoint(patch.browser_cdp_ws_url.trim(), { allowQuery: false });
+    }
     const cur = this.loadConfig();
     const nextProvider = patch.provider ?? cur.provider;
     let nextPreset: SoulPresetId = patch.soul_preset ?? cur.soul_preset;
@@ -1534,6 +1597,7 @@ export class ErebusAgent extends DurableObject<Env> {
       telegram_chat_id: patch.telegram_chat_id !== undefined ? patch.telegram_chat_id.trim() : cur.telegram_chat_id,
       edge_shell_enabled: patch.edge_shell_enabled ?? cur.edge_shell_enabled ?? false,
       browser_enabled: patch.browser_enabled ?? cur.browser_enabled ?? Boolean(this.env.BROWSER || this.env.CDP_WS_URL),
+      browser_eval_enabled: patch.browser_eval_enabled ?? cur.browser_eval_enabled ?? false,
       browser_provider: patch.browser_provider ?? cur.browser_provider ?? (this.env.BROWSER ? "cf-browser-run" : "custom-cdp"),
       browser_cdp_ws_url: patch.browser_cdp_ws_url !== undefined ? patch.browser_cdp_ws_url.trim() : (cur.browser_cdp_ws_url || this.env.CDP_WS_URL || ""),
     };

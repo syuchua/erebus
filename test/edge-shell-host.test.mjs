@@ -19,6 +19,9 @@ test("host dispatcher completes fetch, pipeline, and SQLite VFS write", async ()
     shellModule,
   );
   assert.equal(result.is_error, undefined);
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.stderr, "");
+  assert.equal(result.truncated, false);
   assert.deepEqual(calls, [["fetch", "https://public.example/feed"]]);
   assert.deepEqual(writes, [["/workspace/releases.txt", "release A\nRELEASE B\n"]]);
   assert.match(result.output, /Wrote 20 bytes to \/workspace\/releases.txt/);
@@ -49,7 +52,28 @@ test("host failures and unsupported syntax return errors without unintended VFS 
   const fetchError = await runEdgeShellWasm("fetch https://private.example", host, shellModule);
   assert.equal(fetchError.is_error, true);
   assert.equal(fetchError.output, "fetch denied");
+  assert.equal(fetchError.stderr, "fetch denied");
+  assert.equal(fetchError.exit_code, 1);
   const syntaxError = await runEdgeShellWasm("cat /workspace/a; rm -rf /", host, shellModule);
   assert.equal(syntaxError.is_error, true);
+  assert.equal(syntaxError.exit_code, 2);
   assert.equal(writes, 0);
+});
+
+test("host dispatcher lists and deletes files through the agent VFS boundary", async () => {
+  const calls = [];
+  const host = {
+    fetchUrl: async () => { throw new Error("unexpected fetch"); },
+    vfsGet: async () => { throw new Error("unexpected read"); },
+    vfsPut: async () => { throw new Error("unexpected write"); },
+    vfsList: async (path) => { calls.push(["list", path]); return "/r2/docs/a.md\n"; },
+    vfsDelete: async (path) => { calls.push(["delete", path]); },
+  };
+  const listed = await runEdgeShellWasm("ls /r2/docs/", host, shellModule);
+  assert.equal(listed.output, "/r2/docs/a.md\n");
+  const deleted = await runEdgeShellWasm("rm /r2/docs/a.md", host, shellModule);
+  assert.equal(deleted.output, "Deleted /r2/docs/a.md");
+  assert.equal(deleted.exit_code, 0);
+  assert.equal(deleted.stdout, "");
+  assert.deepEqual(calls, [["list", "/r2/docs/"], ["delete", "/r2/docs/a.md"]]);
 });

@@ -22,6 +22,8 @@ var destination: []const u8 = "";
 var grep_text: []const u8 = "";
 var grep_insensitive = false;
 var line_limit: usize = cap;
+var vfs_action: enum { source, list, delete } = .source;
+var error_code: u32 = 0;
 
 export fn shell_input_ptr() [*]u8 {
     return &input;
@@ -43,6 +45,9 @@ export fn shell_output_ptr() [*]const u8 {
 }
 export fn shell_output_len() usize {
     return output_len;
+}
+export fn shell_error_code() u32 {
+    return error_code;
 }
 
 fn token(i: usize) []const u8 {
@@ -112,6 +117,15 @@ fn safeVfsPath(path: []const u8) bool {
     return true;
 }
 
+fn safeVfsDirectory(path: []const u8) bool {
+    if (!(std.mem.startsWith(u8, path, "/workspace/") or std.mem.startsWith(u8, path, "/r2/"))) return false;
+    if (path.len < 4 or path[path.len - 1] != '/') return false;
+    if (std.mem.indexOf(u8, path, "\\") != null or std.mem.indexOf(u8, path, "//") != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
+    return true;
+}
+
 fn jsonString(value: []const u8, out: []u8, cursor: *usize) !void {
     if (cursor.* + 1 >= out.len) return error.YieldTooLarge;
     out[cursor.*] = '"';
@@ -157,6 +171,16 @@ fn setPutYield() !void {
     yielded_len = p + tail.len;
 }
 
+fn setVfsActionYield(op: []const u8) !void {
+    var p: usize = 0;
+    const prefix = if (std.mem.eql(u8, op, "vfs_list")) "{\"op\":\"vfs_list\",\"path\":" else "{\"op\":\"vfs_del\",\"path\":";
+    @memcpy(yielded[p .. p + prefix.len], prefix);
+    p += prefix.len;
+    try jsonString(source, &yielded, &p);
+    yielded[p] = '}';
+    yielded_len = p + 1;
+}
+
 fn parseHead(i: *usize) !void {
     if (i.* >= token_count or !std.mem.eql(u8, token(i.*), "head")) return error.InvalidCommand;
     i.* += 1;
@@ -169,7 +193,20 @@ fn parseHead(i: *usize) !void {
 
 fn parseCommand(raw: []const u8) !void {
     try lex(raw);
+    if (token_count == 2 and std.mem.eql(u8, token(0), "ls")) {
+        if (!safeVfsDirectory(token(1))) return error.InvalidSource;
+        source = token(1);
+        vfs_action = .list;
+        return;
+    }
+    if (token_count == 2 and std.mem.eql(u8, token(0), "rm")) {
+        if (!safeVfsPath(token(1))) return error.InvalidDestination;
+        source = token(1);
+        vfs_action = .delete;
+        return;
+    }
     if (token_count < 2 or (!std.mem.eql(u8, token(0), "fetch") and !std.mem.eql(u8, token(0), "cat"))) return error.InvalidCommand;
+    vfs_action = .source;
     source_kind = if (std.mem.eql(u8, token(0), "fetch")) .fetch else .vfs;
     source = token(1);
     if (source.len == 0 or (source_kind == .vfs and !safeVfsPath(source))) return error.InvalidSource;
@@ -266,16 +303,37 @@ fn processBody(bytes: []const u8) !void {
 }
 
 export fn shell_start(ptr: [*]const u8, len: usize) u32 {
-    if (len > cap) return 4;
+    error_code = 0;
+    if (len > cap) { error_code = 3; return 4; }
     @memcpy(input[0..len], ptr[0..len]);
     output_len = 0;
     yielded_len = 0;
     state = 0;
-    parseCommand(input[0..len]) catch {
+    vfs_action = .source;
+    destination = "";
+    grep_text = "";
+    grep_insensitive = false;
+    line_limit = cap;
+    parseCommand(input[0..len]) catch |err| {
+        error_code = switch (err) {
+            error.TooManyTokens, error.TokenTooLong, error.GrepPatternTooLong => 3,
+            else => 2,
+        };
         state = 4;
         return 4;
     };
+    if (vfs_action == .list or vfs_action == .delete) {
+        const deleting = vfs_action == .delete;
+        setVfsActionYield(if (deleting) "vfs_del" else "vfs_list") catch {
+            error_code = 3;
+            state = 4;
+            return 4;
+        };
+        state = if (deleting) 7 else 6;
+        return state;
+    }
     setSourceYield() catch {
+        error_code = 3;
         state = 4;
         return 4;
     };
@@ -284,21 +342,24 @@ export fn shell_start(ptr: [*]const u8, len: usize) u32 {
 }
 
 export fn shell_resume(ptr: [*]const u8, len: usize) u32 {
-    if (len > cap or (state != 1 and state != 3 and state != 2)) {
+    if (len > cap or (state != 1 and state != 3 and state != 2 and state != 6 and state != 7)) {
+        error_code = 3;
         state = 4;
         return 4;
     }
-    if (state == 2) {
+    if (state == 2 or state == 7) {
         state = 5;
         yielded_len = 0;
         return 0;
     }
     processBody(ptr[0..len]) catch {
+        error_code = 3;
         state = 4;
         return 4;
     };
     if (destination.len > 0) {
         setPutYield() catch {
+            error_code = 3;
             state = 4;
             return 4;
         };
