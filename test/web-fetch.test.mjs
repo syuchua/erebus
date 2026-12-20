@@ -19,9 +19,43 @@ test("safeEdgeWebFetch blocks loopback, RFC1918, metadata, and file schemes", as
     "http://10.0.0.1/",
     "http://192.168.1.1/",
     "http://100.64.0.1/",
+    "http://[::ffff:7f00:1]/",
+    "http://[::]/",
     "file:///etc/passwd",
   ]) {
     const res = await safeEdgeWebFetch(blocked);
     assert.equal(res.is_error, true, `Expected ${blocked} to be blocked`);
+    assert.doesNotMatch(res.output, /fetch failed/, `Expected ${blocked} to be rejected before network I/O`);
   }
+});
+
+test("safeEdgeWebFetch validates every redirect before requesting it", async () => {
+  const requested = [];
+  const redirectFetch = async (url) => {
+    requested.push(String(url));
+    return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/admin" } });
+  };
+  const result = await safeEdgeWebFetch("https://public.example/start", { fetchImpl: redirectFetch });
+  assert.equal(result.is_error, true);
+  assert.match(result.output, /Refused redirect/);
+  assert.deepEqual(requested, ["https://public.example/start"]);
+  const followed = [];
+  const safeRedirect = async (url) => {
+    followed.push(String(url));
+    if (followed.length === 1) return new Response(null, { status: 302, headers: { location: "/final" } });
+    return new Response("ok", { headers: { "content-type": "text/plain" } });
+  };
+  const safe = await safeEdgeWebFetch("https://public.example/start", { fetchImpl: safeRedirect });
+  assert.equal(safe.is_error, false);
+  assert.deepEqual(followed, ["https://public.example/start", "https://public.example/final"]);
+});
+
+test("safeEdgeWebFetch bounds response reads by bytes", async () => {
+  const fetchImpl = async () => new Response("abcdefghijk", { headers: { "content-type": "text/plain" } });
+  const result = await safeEdgeWebFetch("https://public.example/", { maxBytes: 5, fetchImpl });
+  assert.match(result.output, /abcde/);
+  assert.match(result.output, /truncated at 5 bytes/);
+  assert.ok(result.output.length < 180);
+  const exact = await safeEdgeWebFetch("https://public.example/", { maxBytes: 5, fetchImpl: async () => new Response("abcde") });
+  assert.doesNotMatch(exact.output, /truncated/);
 });

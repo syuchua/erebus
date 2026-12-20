@@ -6,11 +6,13 @@
   "description": "Zero-VPS autonomous Personal Agent running on Cloudflare Durable Objects + zpi-core.wasm (143 KiB gzip, 0 host imports) with SQLite memory, self-scheduling alarms, Telegram Bot, Web PWA, and bidirectional MCP.",
   "scripts": {
     "sync:core": "node scripts/sync-zpi-core.mjs",
-    "predev": "npm run sync:core",
+    "build:edge-shell": "node scripts/build-edge-shell.mjs",
+    "predev": "npm run sync:core && npm run build:edge-shell",
     "dev": "cf dev",
-    "prebuild": "npm run sync:core",
+    "pretest": "npm run build:edge-shell",
+    "prebuild": "npm run sync:core && npm run build:edge-shell",
     "build": "cf build",
-    "predeploy": "npm run sync:core",
+    "predeploy": "npm run sync:core && npm run build:edge-shell",
     "deploy": "cf deploy",
     "test": "node --test test/*.test.mjs"
   },

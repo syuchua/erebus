@@ -30,6 +30,11 @@ jobs:
           node-version: "22"
           cache: npm
 
+      - name: Setup Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
       - name: Check Cloudflare API Token
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -56,6 +61,7 @@ jobs:
       - name: Build Cloudflare Worker & PWA bundle
         env:
           EREBUS_DOMAIN: ${{ inputs.erebus_domain || vars.EREBUS_DOMAIN }}
+          EREBUS_R2_BUCKET: ${{ vars.EREBUS_R2_BUCKET }}
         run: npm run build
 
       - name: Prepare optional Worker secrets file
@@ -70,6 +76,7 @@ jobs:
           LLM_ENDPOINT: ${{ secrets.LLM_ENDPOINT }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CDP_WS_URL: ${{ secrets.CDP_WS_URL }}
         run: |
           node -e '
             const fs = require("node:fs");
@@ -82,7 +89,8 @@ jobs:
               "LLM_PROVIDER",
               "LLM_ENDPOINT",
               "LLM_MODEL",
-              "LLM_API_KEY"
+              "LLM_API_KEY",
+              "CDP_WS_URL"
             ];
             const out = {};
             for (const k of keys) {
@@ -105,6 +113,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           EREBUS_DOMAIN: ${{ inputs.erebus_domain || vars.EREBUS_DOMAIN }}
+          EREBUS_R2_BUCKET: ${{ vars.EREBUS_R2_BUCKET }}
         run: |
           if [ "${{ steps.prep_secrets.outputs.has_secrets }}" = "true" ]; then
             npx cf deploy --prebuilt --force --secrets-file .ci-secrets.json

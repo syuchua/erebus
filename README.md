@@ -27,7 +27,7 @@ Erebus lives inside isolated per-shard **Cloudflare Durable Objects** (`primary`
 
 ## 1. Local Development
 
-Requires **Node.js 22.18+**.
+Requires **Node.js 22.18+** and **Zig 0.17.0**. Zig builds the restricted `edge_sh` WASM module during local dev, test, build, and deploy hooks.
 
 ```bash
 git clone https://github.com/syuchua/erebus.git
@@ -36,7 +36,9 @@ npm install
 npm run dev
 ```
 
-`predev` / `prebuild` automatically downloads `zpi-core.wasm` from `syuchua/zpi` GitHub Releases and verifies its SHA-256 checksum (or copies from a sibling `../zpi` checkout if present).
+`predev` / `prebuild` automatically downloads `zpi-core.wasm` from `syuchua/zpi` GitHub Releases and verifies its SHA-256 checksum (or copies from a sibling `../zpi` checkout if present), then builds `edge-shell.wasm` with Zig.
+
+The restricted Shell is disabled by default. Browser tools default to Cloudflare Browser Run when the `BROWSER` binding is available, and can be disabled in **`/admin` → Models & Keys**. For a real Browser Run smoke test without deploying, start local dev with `EREBUS_REMOTE_BINDINGS=true npm run dev` while logged in with `cf auth login`. This connects the local Worker to your Cloudflare Browser Run account and uses its quota. For R2-backed paths, create a bucket and set `EREBUS_R2_BUCKET` in the build environment before running `npm run dev` or deploying. The same remote-dev flag connects that R2 binding to the named real bucket, so shell writes affect that bucket. Choose **Custom page-level CDP** to use Browserless/Browserbase, then set `CDP_WS_URL` as a Worker secret or enter a public `wss://` endpoint in `/admin`. A URL saved through `/admin` is persisted in that agent's DO SQLite, though it is excluded from public status responses. Browser Run creates one session per agent turn and closes it at turn end. Cloudflare Browser Run navigation/snapshot and the DO-to-R2 write/read path passed a live Worker smoke test on 2026-12-20. Local Vite remote bindings timed out for these two paths, so the live test used the deployed Worker. The smoke object was deleted and Shell was returned to disabled state.
 
 Open the printed local URL, configure your model provider/endpoint/API key in **`/admin` → Models & Keys**, and start chatting (try `/status`, `/soul`, `⌘K`, or `/?blackwall=1`).
 
@@ -68,7 +70,7 @@ EREBUS_DOMAIN=erebus.example.com npm run deploy -- --secrets-file .secrets
 ## 3. One-Click Deploy via GitHub Actions
 
 This repository includes two workflows:
-- **`.github/workflows/ci.yml`**: Automatically runs `sync:core` → `tsc --noEmit` → `npm test` → `cf build` on every push and PR.
+- **`.github/workflows/ci.yml`**: Sets up Zig 0.17.0 and automatically runs `sync:core` → `tsc --noEmit` → `npm test` → `cf build` on every push and PR.
 - **`.github/workflows/deploy.yml`**: Manual **Deploy to Cloudflare** button (**Actions → Deploy to Cloudflare → Run workflow**) that runs the full check & build pipeline and deploys automatically via `cf deploy --prebuilt --force`.
 
 ### Required GitHub Secrets & Optional Variables
@@ -81,6 +83,8 @@ Go to **Repository → Settings → Secrets and variables → Actions**:
 | **Secret** | `CLOUDFLARE_ACCOUNT_ID` | Optional | Set if your API token has access to multiple Cloudflare accounts. |
 | **Secret** | `EREBUS_TOKEN` | Recommended | Operator access key enabling the **Blackwall Gate**, `/api/*` auth, and `/mcp` Bearer auth. If omitted on subsequent deploys, existing Worker secrets are preserved. |
 | **Variable** | `EREBUS_DOMAIN` | Optional | Default custom domain to bind (e.g. `erebus.example.com`). Can also be overridden per run in the workflow dispatch dialog. |
+| **Variable** | `EREBUS_R2_BUCKET` | Optional | Existing R2 bucket name for `/r2` shell paths. The workflow adds the binding at build time. |
+| **Secret** | `CDP_WS_URL` | Optional | Page-level custom CDP WebSocket endpoint when selecting the custom browser provider. |
 | **Secret** | `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot token for `/telegram/webhook` chat & alarm pushes. |
 | **Secret** | `TELEGRAM_WEBHOOK_SECRET` | Optional | Secret header verified on `X-Telegram-Bot-Api-Secret-Token`. |
 | **Secret** | `TELEGRAM_ALLOWED_CHAT_ID` | Optional | Restrict Telegram Bot replies and alarm alerts to a single numeric chat ID. |

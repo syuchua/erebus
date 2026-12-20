@@ -11,10 +11,18 @@ const BLOCKED_HOSTS = new Set([
   "metadata",
 ]);
 
-function isPrivateOrBlockedHost(hostname: string): boolean {
+export function isPrivateOrBlockedHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!h || BLOCKED_HOSTS.has(h) || h.endsWith(".local") || h.endsWith(".internal")) return true;
-  if (h === "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+  if (h === "::" || h === "::1" || h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")) return true;
+  const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+  if (mappedV4 && isPrivateOrBlockedHost(mappedV4[1])) return true;
+  const mappedV4Hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+  if (mappedV4Hex) {
+    const high = Number.parseInt(mappedV4Hex[1], 16);
+    const low = Number.parseInt(mappedV4Hex[2], 16);
+    if (isPrivateOrBlockedHost(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`)) return true;
+  }
 
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (ipv4) {
@@ -50,8 +58,9 @@ export function stripHtmlToText(html: string): string {
 
 export async function safeEdgeWebFetch(
   rawUrl: string,
-  { maxBytes = 256 * 1024, timeoutMs = 15_000 } = {},
+  { maxBytes = 256 * 1024, timeoutMs = 15_000, fetchImpl = fetch }: { maxBytes?: number; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
 ): Promise<{ output: string; is_error: boolean; hint: string }> {
+  maxBytes = Number.isFinite(maxBytes) ? Math.max(1, Math.floor(maxBytes)) : 256 * 1024;
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -68,18 +77,58 @@ export async function safeEdgeWebFetch(
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const resp = await fetch(url.href, {
-      method: "GET",
-      headers: {
-        "User-Agent": "Erebus/0.1 (+https://github.com/syuchua/erebus)",
-        Accept: "text/markdown, text/plain, text/html, application/json;q=0.9",
-      },
-      redirect: "follow",
-      signal: ac.signal,
-    });
+    let resp: Response | undefined;
+    for (let redirects = 0; redirects <= 5; redirects++) {
+      resp = await fetchImpl(url.href, {
+        method: "GET",
+        headers: {
+          "User-Agent": "Erebus/0.1 (+https://github.com/syuchua/erebus)",
+          Accept: "text/markdown, text/plain, text/html, application/json;q=0.9",
+        },
+        redirect: "manual",
+        signal: ac.signal,
+      });
+      if (![301, 302, 303, 307, 308].includes(resp.status)) break;
+      const location = resp.headers.get("location");
+      if (!location) break;
+      if (redirects === 5) throw new Error("Too many redirects (maximum 5)");
+      const next = new URL(location, url);
+      if (next.protocol !== "https:" && next.protocol !== "http:") throw new Error(`Blocked redirect scheme: ${next.protocol}`);
+      if (next.username || next.password || isPrivateOrBlockedHost(next.hostname)) throw new Error(`Refused redirect to private/internal host: ${next.hostname}`);
+      await resp.body?.cancel();
+      url = next;
+    }
+    if (!resp) throw new Error("No HTTP response");
     const ct = resp.headers.get("content-type") || "";
-    const raw = await resp.text();
-    const clipped = raw.length > maxBytes ? raw.slice(0, maxBytes) + `\n... [truncated at ${maxBytes} chars]` : raw;
+    let raw = "";
+    let truncated = false;
+    if (resp.body) {
+      const reader = resp.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const remaining = maxBytes - total;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) chunks.push(value.subarray(0, remaining));
+          total = maxBytes; truncated = true;
+          await reader.cancel();
+          break;
+        }
+        chunks.push(value); total += value.byteLength;
+        if (total >= maxBytes) {
+          const next = await reader.read();
+          if (!next.done) { truncated = true; await reader.cancel(); }
+          break;
+        }
+      }
+      const joined = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+      raw = new TextDecoder().decode(joined);
+    }
+    const clipped = truncated ? raw + `\n... [truncated at ${maxBytes} bytes]` : raw;
     const body = /text\/html/i.test(ct) ? stripHtmlToText(clipped) : clipped;
     const header = `URL: ${resp.url || url.href}\nHTTP ${resp.status} (${ct || "unknown"})\n\n`;
     return {

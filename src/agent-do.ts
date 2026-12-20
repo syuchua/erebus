@@ -10,6 +10,9 @@ import {
 } from "./vendor/zpi-core.mjs";
 import { getWasmRuntime } from "./wasm-loader.ts";
 import { safeEdgeWebFetch } from "./web-fetch.ts";
+import { BrowserCdpSession, browserTool } from "./browser-cdp.ts";
+import { runEdgeShellWasm } from "./edge-shell-host.ts";
+import edgeShellWasm from "./vendor/edge-shell.wasm";
 import { sendTelegramMessage } from "./telegram.ts";
 import { DEFAULT_SOUL_PRESET, DEFAULT_SYSTEM_PROMPT, SOUL_PRESETS, getSoulPreset } from "./soul.ts";
 import { BUILTIN_SLASH_COMMANDS, parseSlashInput, sanitizeAgentSlug } from "./slash-defs.ts";
@@ -127,6 +130,21 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
     description: "Return the current UTC ISO-8601 timestamp and epoch milliseconds.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "edge_sh",
+    description: "Run a restricted Zig/WASM shell command. Supports fetch URL or cat /workspace|/r2/PATH with optional | grep [-i] TEXT, | head [-n] N, and > /workspace|/r2/PATH. Network access is public HTTP(S) only.",
+    parameters: { type: "object", properties: { command: { type: "string", maxLength: 4096 } }, required: ["command"], additionalProperties: false },
+  },
+  {
+    name: "browser_open",
+    description: "Navigate the configured remote CDP page to a public URL.",
+    parameters: { type: "object", properties: { url: { type: "string" }, viewport: { type: "object", properties: { width: { type: "integer" }, height: { type: "integer" } } } }, required: ["url"], additionalProperties: false },
+  },
+  { name: "browser_snapshot", description: "Return a compact page text and interactive element snapshot from the configured CDP browser.", parameters: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "browser_act", description: "Act on an element ref from browser_snapshot. Supported actions are click, fill, type, and press.", parameters: { type: "object", properties: { action: { type: "string", enum: ["click", "fill", "type", "press"] }, ref: { type: "string" }, value: { type: "string" } }, required: ["action", "ref"], additionalProperties: false } },
+  { name: "browser_screenshot", description: "Capture the current page viewport as JPEG data for visual inspection.", parameters: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "browser_close", description: "Close the current remote browser CDP connection.", parameters: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "browser_eval", description: "Evaluate a JavaScript expression in the current remote page. Use only for trusted pages and necessary inspection.", parameters: { type: "object", properties: { expression: { type: "string", maxLength: 4000 } }, required: ["expression"], additionalProperties: false } },
 ];
 
 const INBOUND_MCP_TOOLS: ZpiToolDefinition[] = [
@@ -222,6 +240,8 @@ const CONTINUE_CHECKPOINT_PROMPT =
 
 export class ErebusAgent extends DurableObject<Env> {
   private sql: SqlStorage;
+  private edgeShellModule?: WebAssembly.Module;
+  private browserCdpSession = new BrowserCdpSession();
   private turnBusy = false;
   private runState: AgentRunState = "IDLE";
   private mcpPool = new Map<string, { url: string; token: string; client: ZpiMcpClient; connectedAt: number }>();
@@ -245,6 +265,12 @@ export class ErebusAgent extends DurableObject<Env> {
           content TEXT NOT NULL,
           tags TEXT NOT NULL DEFAULT '',
           created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vfs_files (
+          path TEXT PRIMARY KEY,
+          content BLOB NOT NULL,
+          size INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS schedules (
@@ -478,6 +504,10 @@ export class ErebusAgent extends DurableObject<Env> {
       context_mode: "auto",
       max_steps: 64,
       telegram_chat_id: this.env.TELEGRAM_ALLOWED_CHAT_ID || "",
+      edge_shell_enabled: false,
+      browser_enabled: Boolean(this.env.BROWSER || this.env.CDP_WS_URL),
+      browser_provider: this.env.CDP_WS_URL && !this.env.BROWSER ? "custom-cdp" : "cf-browser-run",
+      browser_cdp_ws_url: this.env.CDP_WS_URL || "",
     };
     if (!raw) return defaults;
     try {
@@ -497,6 +527,10 @@ export class ErebusAgent extends DurableObject<Env> {
         context_mode: parsed.context_mode || defaults.context_mode,
         max_steps: maxSteps,
         telegram_chat_id: parsed.telegram_chat_id ?? defaults.telegram_chat_id,
+        edge_shell_enabled: parsed.edge_shell_enabled === true,
+        browser_enabled: parsed.browser_enabled === true || (parsed.browser_enabled === undefined && defaults.browser_enabled),
+        browser_provider: parsed.browser_provider === "custom-cdp" ? "custom-cdp" : (parsed.browser_provider === "cf-browser-run" ? "cf-browser-run" : defaults.browser_provider),
+        browser_cdp_ws_url: parsed.browser_cdp_ws_url ?? defaults.browser_cdp_ws_url,
       };
     } catch {
       return defaults;
@@ -504,11 +538,12 @@ export class ErebusAgent extends DurableObject<Env> {
   }
 
   private toPublicConfig(cfg: AgentConfig): PublicAgentConfig {
-    const { api_key, ...rest } = cfg;
+    const { api_key, browser_cdp_ws_url, ...rest } = cfg;
     return {
       ...rest,
       has_api_key: Boolean(api_key),
       api_key_hint: maskKey(api_key),
+      has_browser_cdp_ws_url: Boolean(browser_cdp_ws_url),
     };
   }
 
@@ -684,7 +719,7 @@ export class ErebusAgent extends DurableObject<Env> {
   private async executeBuiltinTool(call: {
     name: string;
     arguments: Record<string, unknown>;
-  }): Promise<{ output: string; is_error?: boolean; hint?: string }> {
+  }): Promise<{ output: string; is_error?: boolean; hint?: string; images?: Array<{ mime_type: string; data: string }> }> {
     const args = call.arguments || {};
     switch (call.name) {
       case "memory_save": {
@@ -752,6 +787,19 @@ export class ErebusAgent extends DurableObject<Env> {
       case "web_fetch": {
         return safeEdgeWebFetch(String(args.url || ""));
       }
+      case "edge_sh": {
+        const cfg = this.loadConfig();
+        if (!cfg.edge_shell_enabled) return { output: "edge_sh is disabled in configuration", is_error: true };
+        return this.executeEdgeShell(String(args.command || ""));
+      }
+      case "browser_open": case "browser_snapshot": case "browser_act": case "browser_screenshot": case "browser_eval": case "browser_close": {
+        const cfg = this.loadConfig();
+        if (!cfg.browser_enabled) return { output: "Browser tools are disabled in configuration", is_error: true };
+        const endpoint = cfg.browser_cdp_ws_url || this.env.CDP_WS_URL || "";
+        const browserBinding = cfg.browser_provider === "cf-browser-run" ? this.env.BROWSER : undefined;
+        if (!browserBinding && !endpoint) return { output: "Browser Run binding unavailable. Choose custom-cdp and configure a CDP WebSocket URL, or deploy with the BROWSER binding.", is_error: true };
+        return browserTool(endpoint, call.name, args, this.browserCdpSession, browserBinding);
+      }
       case "current_time": {
         const now = Date.now();
         return { output: JSON.stringify({ iso: new Date(now).toISOString(), epoch_ms: now }) };
@@ -759,6 +807,73 @@ export class ErebusAgent extends DurableObject<Env> {
       default:
         return { output: `Unknown tool: ${call.name}`, is_error: true };
     }
+  }
+
+  private async executeEdgeShell(command: string): Promise<{ output: string; is_error?: boolean }> {
+    try {
+      if (!this.edgeShellModule) this.edgeShellModule = edgeShellWasm;
+      const encoder = new TextEncoder(); const decoder = new TextDecoder();
+      return runEdgeShellWasm(command, {
+        fetchUrl: async (url) => {
+          const fetched = await safeEdgeWebFetch(url, { maxBytes: 64 * 1024 - 128 });
+          if (fetched.is_error) throw new Error(fetched.output.slice(0, 500));
+          const split = fetched.output.indexOf("\n\n");
+          return encoder.encode(split >= 0 ? fetched.output.slice(split + 2) : fetched.output);
+        },
+        vfsGet: (path) => this.readShellVfs(path),
+        vfsPut: (path, bytes) => this.writeShellVfs(path, bytes),
+      }, this.edgeShellModule);
+    } catch (error) { return { output: error instanceof Error ? error.message : String(error), is_error: true }; }
+  }
+
+  private async readShellVfs(path: string): Promise<Uint8Array> {
+    if (path.startsWith("/workspace/")) {
+      const row = this.sql.exec<{ content: ArrayBuffer }>("SELECT content FROM vfs_files WHERE path = ?", path).toArray()[0];
+      if (!row) throw new Error(`VFS file not found: ${path}`);
+      return new Uint8Array(row.content);
+    }
+    if (path.startsWith("/r2/")) {
+      if (!this.env.EREBUS_R2) throw new Error("R2 VFS is unavailable. Configure EREBUS_R2_BUCKET.");
+      const object = await this.env.EREBUS_R2.get(this.shellR2Key(path));
+      if (!object) throw new Error(`R2 object not found: ${path}`);
+      if (object.size > 64 * 1024) throw new Error("R2 object exceeds the 64 KiB shell limit");
+      const bytes = new Uint8Array(await object.arrayBuffer());
+      if (bytes.byteLength > 64 * 1024) throw new Error("R2 object exceeds the 64 KiB shell limit");
+      return bytes;
+    }
+    throw new Error(`Unsupported VFS path: ${path}`);
+  }
+
+  private async writeShellVfs(path: string, bytes: Uint8Array): Promise<void> {
+    if (path.startsWith("/workspace/")) {
+      if (bytes.byteLength > 64 * 1024) throw new Error("Workspace file exceeds 64 KiB limit");
+      const usage = this.sql.exec<{ files: number; bytes: number | null }>("SELECT COUNT(*) AS files, SUM(size) AS bytes FROM vfs_files").toArray()[0];
+      const existing = this.sql.exec<{ size: number }>("SELECT size FROM vfs_files WHERE path = ?", path).toArray()[0];
+      const filesAfter = Number(usage?.files || 0) + (existing ? 0 : 1);
+      const bytesAfter = Number(usage?.bytes || 0) - Number(existing?.size || 0) + bytes.byteLength;
+      if (filesAfter > 128) throw new Error("Workspace VFS is limited to 128 files per agent");
+      if (bytesAfter > 2 * 1024 * 1024) throw new Error("Workspace VFS is limited to 2 MiB per agent");
+      const blob = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(blob).set(bytes);
+      this.sql.exec(
+        "INSERT INTO vfs_files (path, content, size, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET content = excluded.content, size = excluded.size, updated_at = excluded.updated_at",
+        path,
+        blob,
+        bytes.byteLength,
+        Date.now(),
+      );
+      return;
+    }
+    if (path.startsWith("/r2/")) {
+      if (!this.env.EREBUS_R2) throw new Error("R2 VFS is unavailable. Configure EREBUS_R2_BUCKET.");
+      await this.env.EREBUS_R2.put(this.shellR2Key(path), bytes, { httpMetadata: { contentType: "text/plain; charset=utf-8" } });
+      return;
+    }
+    throw new Error(`Unsupported VFS path: ${path}`);
+  }
+
+  private shellR2Key(path: string): string {
+    return `shards/${this.getAgentId()}/${path.slice("/r2/".length)}`;
   }
 
   // -------------------------------------------------------------------------
@@ -1417,6 +1532,10 @@ export class ErebusAgent extends DurableObject<Env> {
           ? Math.min(200, Math.max(8, Math.floor(Number(patch.max_steps))))
           : cur.max_steps,
       telegram_chat_id: patch.telegram_chat_id !== undefined ? patch.telegram_chat_id.trim() : cur.telegram_chat_id,
+      edge_shell_enabled: patch.edge_shell_enabled ?? cur.edge_shell_enabled ?? false,
+      browser_enabled: patch.browser_enabled ?? cur.browser_enabled ?? Boolean(this.env.BROWSER || this.env.CDP_WS_URL),
+      browser_provider: patch.browser_provider ?? cur.browser_provider ?? (this.env.BROWSER ? "cf-browser-run" : "custom-cdp"),
+      browser_cdp_ws_url: patch.browser_cdp_ws_url !== undefined ? patch.browser_cdp_ws_url.trim() : (cur.browser_cdp_ws_url || this.env.CDP_WS_URL || ""),
     };
     this.setKv("config", JSON.stringify(next));
 
@@ -1534,6 +1653,7 @@ export class ErebusAgent extends DurableObject<Env> {
         compactions: res.compactions,
       };
     } finally {
+      await this.browserCdpSession.close();
       await this.closeMcpClients(mcpClients);
       session.destroy();
       this.turnBusy = false;
@@ -2155,6 +2275,7 @@ export class ErebusAgent extends DurableObject<Env> {
       this.broadcastWs({ type: "session_updated", reason: source, ts: Date.now() });
       return { text, thinking, turns: stats.turns };
     } finally {
+      await this.browserCdpSession.close();
       await this.closeMcpClients(mcpClients);
       session.destroy();
       this.turnBusy = false;
@@ -2342,6 +2463,8 @@ export class ErebusAgent extends DurableObject<Env> {
                     if (r.isMcpTool(call.name)) return await r.executeTool(call);
                   }
                   if (call.name === "web_fetch") countSubrequest(2);
+                  if (call.name === "edge_sh") countSubrequest(8); // one fetch (up to 5 redirects) + one VFS write
+                  if (call.name.startsWith("browser_")) countSubrequest(4); // Browser Run launch/connect/upgrade/close, conservatively per tool
                   return await this.executeBuiltinTool(call);
                 } catch (toolErr) {
                   const emsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
@@ -2359,6 +2482,7 @@ export class ErebusAgent extends DurableObject<Env> {
                 output: result.output ?? "",
                 is_error: Boolean(result.is_error),
                 hint: result.hint ?? "",
+                images: (result as { images?: Array<{ mime_type: string; data: string }> }).images,
               });
               const started = toolStartTimes.get(call.id);
               const durationMs = started ? Math.max(1, Date.now() - started) : 0;
@@ -2405,6 +2529,7 @@ export class ErebusAgent extends DurableObject<Env> {
         this.logActivity("error", "Web chat turn failed", msg);
         await emit("error", { error: msg });
       } finally {
+        await this.browserCdpSession.close();
         await this.closeMcpClients(mcpClients);
         session.destroy();
         this.turnBusy = false;

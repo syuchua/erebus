@@ -18,6 +18,12 @@ export interface Env {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_ALLOWED_CHAT_ID?: string;
+  /** Optional R2 backing store for edge_sh output. */
+  EREBUS_R2?: R2Bucket;
+  /** Optional Cloudflare Browser Run binding. */
+  BROWSER?: BrowserRun;
+  /** Page-level CDP WebSocket endpoint. Keep this as a Worker secret. */
+  CDP_WS_URL?: string;
 }
 
 export type SoulPresetId = "blackwall" | "minimal" | "watchdog" | "custom";
@@ -35,11 +41,16 @@ export interface AgentConfig {
   context_mode: "off" | "auto" | "on";
   max_steps: number;
   telegram_chat_id: string;
+  edge_shell_enabled?: boolean;
+  browser_enabled?: boolean;
+  browser_provider?: "cf-browser-run" | "custom-cdp";
+  browser_cdp_ws_url?: string;
 }
 
-export interface PublicAgentConfig extends Omit<AgentConfig, "api_key"> {
+export interface PublicAgentConfig extends Omit<AgentConfig, "api_key" | "browser_cdp_ws_url"> {
   has_api_key: boolean;
   api_key_hint: string;
+  has_browser_cdp_ws_url: boolean;
 }
 
 export type SoulPresetInfo = {

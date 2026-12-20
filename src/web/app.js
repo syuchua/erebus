@@ -393,6 +393,10 @@ async function refreshStatus() {
       $("cfgContext").value = st.config.context_mode || "auto";
       $("cfgMaxSteps").value = String(st.config.max_steps || 64);
       $("cfgTgChat").value = st.config.telegram_chat_id || "";
+      $("cfgShellEnabled").value = String(Boolean(st.config.edge_shell_enabled));
+      $("cfgBrowserEnabled").value = String(Boolean(st.config.browser_enabled));
+      $("cfgBrowserProvider").value = st.config.browser_provider || "cf-browser-run";
+      $("cfgCdpHint").textContent = st.config.has_browser_cdp_ws_url ? "(saved, never returned)" : "(not set)";
     }
 
     $("alarmNextMeta").textContent = st.next_alarm_at ? `Next: ${fmtTime(st.next_alarm_at)}` : "Next: none";
@@ -1687,12 +1691,20 @@ function wireEvents() {
       context_mode: $("cfgContext").value,
       max_steps: Number($("cfgMaxSteps").value) || 64,
       telegram_chat_id: $("cfgTgChat").value.trim(),
+      edge_shell_enabled: $("cfgShellEnabled").value === "true",
+      browser_enabled: $("cfgBrowserEnabled").value === "true",
+      browser_provider: $("cfgBrowserProvider").value,
     };
     const keyVal = $("cfgApiKey").value.trim();
     if (keyVal) patch.api_key = keyVal;
+    const cdpVal = $("cfgCdpUrl").value.trim();
+    if (cdpVal) patch.browser_cdp_ws_url = cdpVal;
+    else if ($("cfgCdpClear").checked) patch.browser_cdp_ws_url = "";
     try {
       await apiJson("/api/config", { method: "POST", body: JSON.stringify(patch) });
       $("cfgApiKey").value = "";
+      $("cfgCdpUrl").value = "";
+      $("cfgCdpClear").checked = false;
       toast("Model config saved in DO SQLite");
       await refreshStatus();
     } catch (err) {

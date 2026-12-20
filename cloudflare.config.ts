@@ -7,6 +7,8 @@ const customDomains = envDomain
   .map((d: string) => d.trim())
   .filter(Boolean);
 const subrequestLimit = Number(envObj.EREBUS_SUBREQUEST_LIMIT || 0);
+const r2BucketName = envObj.EREBUS_R2_BUCKET || "";
+const remoteDevBindings = envObj.EREBUS_REMOTE_BINDINGS === "true";
 
 export default defineConfig({
   worker: {
@@ -46,6 +48,13 @@ export default defineConfig({
         exportName: "ErebusAgent",
       }),
       ASSETS: bindings.assets(),
+      BROWSER: bindings.browser(remoteDevBindings ? { dev: { remote: true } } : undefined),
+      ...(r2BucketName ? {
+        EREBUS_R2: bindings.r2({
+          name: r2BucketName,
+          ...(remoteDevBindings ? { dev: { remote: true } } : {}),
+        }),
+      } : {}),
     },
     observability: {
       enabled: true,
