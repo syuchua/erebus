@@ -12,6 +12,7 @@ import { getWasmRuntime } from "./wasm-loader.ts";
 import { safeEdgeWebFetch } from "./web-fetch.ts";
 import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "./browser-cdp.ts";
 import { runEdgeShellWasm } from "./edge-shell-host.ts";
+import { closeBrowserRunSession, earliestAlarmTime, runtimeJobRetryDelay } from "./runtime-jobs.ts";
 import edgeShellWasm from "./vendor/edge-shell.wasm";
 import { sendTelegramMessage } from "./telegram.ts";
 import { DEFAULT_SOUL_PRESET, DEFAULT_SYSTEM_PROMPT, SOUL_PRESETS, getSoulPreset } from "./soul.ts";
@@ -235,13 +236,14 @@ function formatBytes(n: number): string {
 }
 
 const SUBREQUEST_SOFT_BUDGET = 34;
+const BROWSER_SESSION_FALLBACK_MS = 4 * 60_000;
 const CONTINUE_CHECKPOINT_PROMPT =
   "[Edge continuation checkpoint: resume directly from the tool results above and complete the user's request without repeating completed tool calls.]";
 
 export class ErebusAgent extends DurableObject<Env> {
   private sql: SqlStorage;
   private edgeShellModule?: WebAssembly.Module;
-  private browserCdpSession = new BrowserCdpSession();
+  private browserCdpSession: BrowserCdpSession;
   private turnBusy = false;
   private runState: AgentRunState = "IDLE";
   private mcpPool = new Map<string, { url: string; token: string; client: ZpiMcpClient; connectedAt: number }>();
@@ -249,6 +251,19 @@ export class ErebusAgent extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.browserCdpSession = new BrowserCdpSession({
+      onRemoteSessionCreated: async (sessionId, expiresAt) => {
+        this.sql.exec(
+          "INSERT INTO runtime_jobs (id, owner, fn, payload, run_at, attempts) VALUES (?, 'browser', 'close_session', ?, ?, 0) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, run_at = excluded.run_at, attempts = 0",
+          `browser:${sessionId}`, JSON.stringify({ session_id: sessionId }), Math.min(expiresAt, Date.now() + BROWSER_SESSION_FALLBACK_MS),
+        );
+        await this.reconcileAlarm();
+      },
+      onRemoteSessionClosed: async (sessionId) => {
+        this.sql.exec("DELETE FROM runtime_jobs WHERE id = ? AND owner = 'browser'", `browser:${sessionId}`);
+        await this.reconcileAlarm();
+      },
+    });
     // Allow hibernated WebSockets to answer "ping" -> "pong" without waking the DO.
     try {
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -283,6 +298,15 @@ export class ErebusAgent extends DurableObject<Env> {
           last_run_at INTEGER,
           last_result TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS runtime_jobs (
+          id TEXT PRIMARY KEY,
+          owner TEXT NOT NULL,
+          fn TEXT NOT NULL,
+          payload TEXT NOT NULL DEFAULT '{}',
+          run_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_runtime_jobs_run_at ON runtime_jobs(run_at);
         CREATE TABLE IF NOT EXISTS mcp_servers (
           name TEXT PRIMARY KEY,
           url TEXT NOT NULL,
@@ -343,8 +367,18 @@ export class ErebusAgent extends DurableObject<Env> {
           last_used_at INTEGER
         );
       `);
+      // Constructor initialization runs for fetch, RPC, WebSocket and alarm entrypoints.
+      // Recompute the platform's single alarm from durable rows after eviction/deploy.
+      await this.reconcileAlarm();
     });
   }
+
+  /**
+   * Instance fields are intentionally disposable. Durable state lives in SQLite,
+   * and each cold constructor completes schema/alarm restoration before requests
+   * or RPC methods proceed. Live Browser Run/CDP and MCP sockets are never reused
+   * after a DO hibernation/eviction.
+   */
 
   // -------------------------------------------------------------------------
   // WebSocket Hibernation Broadcast & Lifecycle
@@ -941,16 +975,69 @@ export class ErebusAgent extends DurableObject<Env> {
   // -------------------------------------------------------------------------
 
   private async reconcileAlarm(): Promise<number | null> {
-    const rows = this.sql
+    const scheduleRows = this.sql
       .exec<{ next_at: number | null }>("SELECT MIN(run_at) AS next_at FROM schedules WHERE enabled = 1")
       .toArray();
-    const nextAt = rows[0]?.next_at ?? null;
+    const runtimeRows = this.sql
+      .exec<{ next_at: number | null }>("SELECT MIN(run_at) AS next_at FROM runtime_jobs")
+      .toArray();
+    const nextAt = earliestAlarmTime(scheduleRows[0]?.next_at, runtimeRows[0]?.next_at);
     if (nextAt !== null) {
       await this.ctx.storage.setAlarm(Math.max(nextAt, Date.now() + 1_000));
     } else {
       await this.ctx.storage.deleteAlarm();
     }
     return nextAt;
+  }
+
+  private async runRuntimeJob(job: { id: string; owner: string; fn: string; payload: string; attempts: number }): Promise<void> {
+    if (job.owner === "browser" && job.fn === "close_session") {
+      if (this.turnBusy) {
+        this.sql.exec("UPDATE runtime_jobs SET run_at = ? WHERE id = ?", Date.now() + 60_000, job.id);
+        return;
+      }
+      const payload = JSON.parse(job.payload) as { session_id?: string };
+      const sessionId = String(payload.session_id || "");
+      if (!sessionId) {
+        this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+        return;
+      }
+      if (!this.env.BROWSER) {
+        // Browser Run will expire the session through its bounded keepAlive.
+        // Without the binding we cannot actively close it or retry successfully.
+        this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+        this.logActivity("browser", "Browser Run binding unavailable; provider keepAlive will expire the orphaned session");
+        return;
+      }
+      const closeStatus = await closeBrowserRunSession(this.env.BROWSER, sessionId);
+      if (closeStatus === "missing" || closeStatus === "closed") {
+        this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+        if (closeStatus === "closed") this.logActivity("browser", "Released an orphaned Browser Run session");
+      } else {
+        const retryMs = runtimeJobRetryDelay(job.attempts);
+        this.sql.exec("UPDATE runtime_jobs SET attempts = attempts + 1, run_at = ? WHERE id = ?", Date.now() + retryMs, job.id);
+      }
+      return;
+    }
+    this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+    this.logActivity("runtime", `Discarded unknown durable job ${job.owner}/${job.fn}`, job.id);
+  }
+
+  private async drainRuntimeJobs(now = Date.now()): Promise<void> {
+    const due = this.sql
+      .exec<{ id: string; owner: string; fn: string; payload: string; attempts: number }>(
+        "SELECT id, owner, fn, payload, attempts FROM runtime_jobs WHERE run_at <= ? ORDER BY run_at ASC LIMIT 20", now,
+      )
+      .toArray();
+    for (const job of due) {
+      try {
+        await this.runRuntimeJob(job);
+      } catch (error) {
+        const retryMs = runtimeJobRetryDelay(job.attempts);
+        this.sql.exec("UPDATE runtime_jobs SET attempts = attempts + 1, run_at = ? WHERE id = ?", Date.now() + retryMs, job.id);
+        this.logActivity("error", `Runtime job ${job.owner}/${job.fn} failed`, error instanceof Error ? error.message : String(error));
+      }
+    }
   }
 
   private async executeScheduleJob(job: ScheduleRow, source: "alarm" | "manual"): Promise<{ ok: boolean; text: string; error?: string }> {
@@ -992,6 +1079,7 @@ export class ErebusAgent extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    await this.drainRuntimeJobs(now);
     const due = this.sql
       .exec<ScheduleRow>(
         "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result FROM schedules WHERE enabled = 1 AND run_at <= ? ORDER BY run_at ASC",

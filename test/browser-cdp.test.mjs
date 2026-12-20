@@ -186,11 +186,68 @@ test("Browser Run sessions are closed when CDP WebSocket setup fails", async () 
   let closed = false;
   const binding = {
     launch: async () => ({ sessionId: "failed-session", targets: [{ id: "page", type: "page" }] }),
-    connectSession: async () => ({ webSocket: { fetch: async () => ({ status: 500 }) } }),
+    connectSession: async () => { throw new Error("target connect failed"); },
     closeSession: async () => { closed = true; return { status: "closed" }; },
   };
   const result = await browserTool("", "browser_snapshot", {}, new BrowserCdpSession(), binding);
   assert.equal(result.is_error, true);
-  assert.match(result.output, /did not return a CDP WebSocket/);
+  assert.match(result.output, /target connect failed/);
   assert.equal(closed, true);
+});
+
+test("Browser Run session hooks persist a fallback job and clear it after confirmed close", async () => {
+  const previous = globalThis.WebSocket;
+  globalThis.WebSocket = MockWebSocket;
+  const events = [];
+  const binding = {
+    launch: async () => ({ sessionId: "hook-session", targets: [{ id: "page", type: "page" }] }),
+    connectSession: async () => ({ webSocket: { fetch: async () => ({ webSocket: new MockWebSocket("http://host") }) } }),
+    closeSession: async () => ({ status: "closed" }),
+  };
+  try {
+    const session = new BrowserCdpSession({
+      onRemoteSessionCreated: (id, expiresAt) => events.push(["created", id, expiresAt]),
+      onRemoteSessionClosed: (id) => events.push(["closed", id]),
+    });
+    await session.getPage("", binding);
+    assert.equal(events[0][0], "created");
+    assert.equal(events[0][1], "hook-session");
+    assert.ok(events[0][2] > Date.now());
+    await session.close();
+    assert.deepEqual(events.map(([kind, id]) => [kind, id]), [["created", "hook-session"], ["closed", "hook-session"]]);
+  } finally { globalThis.WebSocket = previous; }
+});
+
+test("Browser Run cleanup hook remains pending when provider reports closing", async () => {
+  const previous = globalThis.WebSocket;
+  globalThis.WebSocket = MockWebSocket;
+  let cleared = false;
+  const binding = {
+    launch: async () => ({ sessionId: "still-closing", targets: [{ id: "page", type: "page" }] }),
+    connectSession: async () => ({ webSocket: { fetch: async () => ({ webSocket: new MockWebSocket("http://host") }) } }),
+    closeSession: async () => ({ status: "closing" }),
+  };
+  try {
+    const session = new BrowserCdpSession({ onRemoteSessionClosed: () => { cleared = true; } });
+    await session.getPage("", binding);
+    await session.close();
+    assert.equal(cleared, false, "durable cleanup row should survive until the provider confirms closure");
+  } finally { globalThis.WebSocket = previous; }
+});
+
+test("Browser Run cleanup hook remains pending when close fails", async () => {
+  const previous = globalThis.WebSocket;
+  globalThis.WebSocket = MockWebSocket;
+  let cleared = false;
+  const binding = {
+    launch: async () => ({ sessionId: "close-failed", targets: [{ id: "page", type: "page" }] }),
+    connectSession: async () => ({ webSocket: { fetch: async () => ({ webSocket: new MockWebSocket("http://host") }) } }),
+    closeSession: async () => { throw new Error("provider error"); },
+  };
+  try {
+    const session = new BrowserCdpSession({ onRemoteSessionClosed: () => { cleared = true; } });
+    await session.getPage("", binding);
+    await session.close();
+    assert.equal(cleared, false);
+  } finally { globalThis.WebSocket = previous; }
 });

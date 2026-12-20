@@ -1,6 +1,10 @@
 /** Minimal page-level CDP adapter for direct WebSocket endpoints. */
 import { isPrivateOrBlockedHost } from "./web-fetch.ts";
 export type CdpResult = { output: string; is_error?: boolean; images?: Array<{ mime_type: string; data: string }> };
+export type BrowserCdpSessionHooks = {
+  onRemoteSessionCreated?: (sessionId: string, expiresAt: number) => Promise<void> | void;
+  onRemoteSessionClosed?: (sessionId: string) => Promise<void> | void;
+};
 
 function validateRemoteUrl(raw: string): string {
   const url = new URL(raw);
@@ -83,6 +87,8 @@ export class CdpPage {
 }
 
 export class BrowserCdpSession {
+  private readonly hooks: BrowserCdpSessionHooks;
+  constructor(hooks: BrowserCdpSessionHooks = {}) { this.hooks = hooks; }
   private page?: CdpPage;
   private endpoint = "";
   private remoteSessionId = "";
@@ -106,14 +112,20 @@ export class BrowserCdpSession {
     if (!this.page && browserBinding) {
       const session = await browserBinding.launch({ targets: true, keepAlive: 300_000 });
       try {
+        this.remoteSessionId = session.sessionId;
+        this.remoteBinding = browserBinding;
+        await this.hooks.onRemoteSessionCreated?.(session.sessionId, Date.now() + 4 * 60_000);
         const target = session.targets?.find((candidate) => candidate.type === "page") || await browserBinding.devtools.newTarget(session.sessionId, "about:blank");
         const connection = await browserBinding.connectSession(session.sessionId, { targetId: target.id });
         this.page = await CdpPage.connectFetcher(connection.webSocket);
         this.endpoint = key;
-        this.remoteSessionId = session.sessionId;
-        this.remoteBinding = browserBinding;
       } catch (error) {
-        await browserBinding.closeSession(session.sessionId).catch(() => undefined);
+        this.page?.close(); this.page = undefined; this.endpoint = "";
+        this.remoteSessionId = ""; this.remoteBinding = undefined;
+        const result = await browserBinding.closeSession(session.sessionId).catch(() => undefined);
+        if (result?.status === "closed") {
+          try { await this.hooks.onRemoteSessionClosed?.(session.sessionId); } catch {}
+        }
         throw error;
       }
     } else if (!this.page) {
@@ -130,7 +142,14 @@ export class BrowserCdpSession {
     const sessionId = this.remoteSessionId;
     const binding = this.remoteBinding;
     this.remoteSessionId = ""; this.remoteBinding = undefined;
-    if (sessionId && binding) await binding.closeSession(sessionId).catch(() => undefined);
+    if (sessionId && binding) {
+      try {
+        const result = await binding.closeSession(sessionId);
+        if (result.status === "closed") await this.hooks.onRemoteSessionClosed?.(sessionId);
+      } catch {
+        // A persisted cleanup job remains as a durable fallback when close fails.
+      }
+    }
   }
 }
 

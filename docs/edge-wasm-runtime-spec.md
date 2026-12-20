@@ -60,9 +60,29 @@ Erebus 当前的核心架构是 **Zero-VPS Autonomous Personal Agent on the Edge
 
 ### 1.3 验证状态与复现
 
-- **Shell WASM**：Zig 0.17 编译 `src/edge-shell.zig` 为约 6.8 KB freestanding module，Node WASM tests 覆盖 fetch、VFS get/put/list/delete yield、过滤、引号、管道顺序和路径穿越。host dispatcher mocks 验证错误 ABI。线上 DO 工具链已通过 public fetch → R2 put → R2 get 端到端 smoke test。
+- **Shell WASM**：Zig 0.17 编译 `src/edge-shell.zig` 为约 7.9 KB freestanding module，Node WASM tests 覆盖 fetch、VFS get/put/list/delete yield、过滤、引号、管道顺序和路径穿越。host dispatcher mocks 验证错误 ABI。线上 DO 工具链已通过 public fetch → R2 put → R2 get 端到端 smoke test。
 - **CDP**：mock page-level protocol 和 Browser Run binding tests 覆盖命令、target 选择、截图附件、同轮复用、关闭和错误清理。独立 CDP probe 已验证本机 page target 协议往返。线上 Browser Run binding 已通过真实 Worker 导航公开页面、获取标题与快照并关闭 session 的 smoke test。
 - **尚未验证**：`custom-cdp` 尚无真实第三方 page-level endpoint smoke test；DNS rebinding/浏览器子资源 SSRF 对抗验证也未做。Browserless/Browserbase 已从本期范围暂缓。Cloudflare Browser Run 和真实 R2 binding 已在线上 DO 运行路径验证。曾尝试本地 Vite Worker remote bindings，但 R2 proxy 返回 500、Browser Run WebSocket upgrade 超时。
+
+### 1.3.1 Cloudflare Agents Runtime 对照
+
+截至 2026-12-20，Cloudflare 的 `agents/lifecycle` 已稳定提供 capability 启动/事件分发与统一 SQLite job queue，并由 Lifecycle 单独拥有 DO 唯一 alarm。多个 capability 以稳定 owner ID 注册 job，按 `onJob()` 分发，支持 retry、reschedule、cancel 与 backlog 诊断。官方文档明确指出 RPC 不会经过 `fetch()`，也不会自动启动 Lifecycle；若引入该 SDK，使用 capability 的 RPC 方法需显式 `await lifecycle.start()`。
+
+Erebus 继续保留自有 `DurableObject` 和 SQLite RPC 接口，暂不整套迁入 Agents SDK Lifecycle。本次新增 `runtime_jobs` 和 `owner/fn/payload` 分发，schedule 与 runtime job 共用一处 `reconcileAlarm()` 计算单个 alarm；现存 `schedules` 表仍保留面向用户的周期任务定义。因此它先解决 alarm 覆盖问题，但不是官方的单表队列实现。长期如果再加入 R2 lifecycle cleanup、MCP lease 等能力，应迁移为一张带 capability owner、稳定 job ID、due time、retry policy 的统一表，并把 schedules 视为 scheduler 的业务定义，或将每个 schedule occurrence 作为同队列 job。
+
+官方 `agents/sessions` 提供树状消息历史、分支、流式读取、非破坏性 compaction 和按需文本检索，但该 capability 当前仍标记为 experimental。Erebus 的 `zpi-core.wasm` 使用线性序列化 snapshot，`rewind()` 修改活动 transcript，`compact()` 的结果保存回当前 snapshot；虽已有持久化和快速重建，尚无原始历史分支、摘要覆盖视图或全文检索。建议先增加版本化 transcript store 与可回退的 compaction snapshot，再评估 Sessions 稳定性及 zpi message 结构适配，避免为单一实验 API 锁定数据格式。
+
+官方 Workers Observability 提供 invocation 自动 traces、logs 与 metrics；Agents tracing/diagnostics channels 增加 turn、RPC、job、schedule、tool 级语义事件。Erebus 已启用 Cloudflare observability，但 `activity_log` 和 SSE tool events 目前不能组成可查询的父子 trace。建议为每个 turn 生成 `trace_id/turn_id`，为 LLM request、每个 tool call、Browser Run session 与 R2 操作写结构化 span/event，记录耗时、成功状态和 provider/operation 名称，绝不写 prompt、API key、CDP URL query 或页面秘密；再以 Workers tracing 或 OTLP exporter 汇总，避免重复采集平台已有的 fetch/R2 子请求 span。
+
+DO hibernation 是实例在事件边界空闲时回收内存实例并按需重建，SQLite/Storage 与接受的 hibernatable WebSocket 仍可持久。Erebus 已用 `ctx.acceptWebSocket()`、`setWebSocketAutoResponse()` 和无状态事件处理支持客户端 socket hibernation；WASM agent session 每次 turn 从 SQLite snapshot 重建，MCP/CDP socket 只在 turn 内存在。此次新增的 Browser Run orphan job 在 `launch()` 后立即持久化，并在确认关闭后删除，冷启动时先完成表结构初始化与 alarm 重算，过期 job 经 Browser binding 关闭，失败按有界指数退避；若部署已无 Browser binding，则删除本地 job，依靠 Browser Run 5 分钟 `keepAlive` 上限回收 provider session，本地兜底 alarm 设在 4 分钟后。它只恢复清理任务，不声称能恢复被中断的任意 JS turn。
+
+建议的演进顺序：
+
+1. 先继续使用当前直接 DO/RPC 架构。把所有新后台职责登记到 `runtime_jobs` 并只经 `reconcileAlarm()` 改动 alarm；随后将 schedules occurrence 逐步转为带稳定 job ID 的 queue entry，完成单表迁移与旧 schedule 数据兼容测试。
+2. 为 Sessions 建立独立 transcript schema，保留 zpi 导出格式 adapter。先实现 append-only 原始消息、branch parent ID、compaction summary overlay 和可回滚活动 head，再考虑惰性 FTS；由于官方 Sessions API 仍是 experimental，不立即切换存储权威。
+3. 建立与平台 trace 关联的 turn/tool 语义 span。先覆盖模型 fetch、tool start/end、Browser Run open/close、R2 操作与 durable job retry，再评估 Workers Trace Events/OTLP 的采样与敏感字段脱敏。
+
+官方参考：[Capabilities](https://developers.cloudflare.com/agents/runtime/capabilities/)、[Lifecycle](https://developers.cloudflare.com/agents/runtime/lifecycle/)、[Jobs and alarms](https://developers.cloudflare.com/agents/runtime/lifecycle/job-queue/)、[Sessions](https://developers.cloudflare.com/agents/runtime/capabilities/sessions/)、[Diagnostics channels](https://developers.cloudflare.com/agents/runtime/observability/diagnostics-channels/)、[Agents tracing](https://developers.cloudflare.com/agents/runtime/observability/tracing/)、[Workers Observability](https://developers.cloudflare.com/workers/observability/)。
 
 ```sh
 npm run build:edge-shell
@@ -74,7 +94,7 @@ node --test experiments/edge-runtime/cdp-protocol-probe.test.mjs experiments/edg
 
 Shell 支持 `fetch URL` 或 `cat /workspace|/r2/PATH`，后接可选 `grep [-i] TEXT`、`head [-n] N`，以及可选末尾重定向到 `/workspace|/r2/PATH`；还支持 `ls /workspace|/r2/PREFIX/` 和 `rm /workspace|/r2/PATH`。列表最多显示 100 项或 32 KiB，可按前缀缩小范围。WASM 为 7.9 KiB、初始内存 512 KiB、最大内存 2 MiB。`/workspace` 存 DO SQLite，最多 128 个文件、总计 2 MiB。`/r2` 使用按 agent shard 隔离的 key 前缀。单次 source 与输出上限 64 KiB，grep pattern 限 256 bytes。R2 尚无自动过期策略，需在 bucket lifecycle 配置或依靠 `rm` 清理。尚无通用 POSIX shell 语法、变量展开、命令链、显式取消或 BusyBox applet。
 
-浏览器 adapter 在每个 agent turn 内复用一条 CDP 连接并在轮末关闭。Browser Run adapter 依据 2026-12-18 官方 binding API 文档并有 mock 测试。2026-12-20 在部署 Worker 上完成真实 Browser Run smoke test。普通本机 `cf dev` 的 Local Explorer 未列出 binding；remote dev proxy 下本地 Worker 的 CDP WebSocket/R2 请求失败，因此真实应用链路使用 Worker 部署验证。当前没有跨 turn 会话保活、cookie/session 管理、console/log 收集或截图归档。`browser_snapshot` 的元素 ref 现在带快照代次（`sN-eN`），`browser_act` 拒绝过期 ref，并检查引用节点仍连接于 DOM。click/press 可指定 0–5000 ms settle delay，但该 delay 不保证导航或 SPA 状态已完成。CDP Fetch guard 会逐个拦截并检查 HTTP(S) 子请求；DNS 解析后的私网目的地仍需 provider egress 规则才能可靠阻断 DNS rebinding。
+浏览器 adapter 在每个 agent turn 内复用一条 CDP 连接并在轮末关闭。Browser Run 的 session ID 另写入 SQLite runtime job，4 分钟后由统一 alarm 兜底关闭；provider 返回 `closing` 或失败时按有界指数退避重试。Browser Run adapter 依据官方 binding API 文档并有 mock 测试。2026-12-20 在部署 Worker 上完成真实 Browser Run smoke test。普通本机 `cf dev` 的 Local Explorer 未列出 binding；remote dev proxy 下本地 Worker 的 CDP WebSocket/R2 请求失败，因此真实应用链路使用 Worker 部署验证。当前没有跨 turn 会话保活、cookie/session 管理、console/log 收集或截图归档。`browser_snapshot` 的元素 ref 现在带快照代次（`sN-eN`），`browser_act` 拒绝过期 ref，并检查引用节点仍连接于 DOM。click/press 可指定 0–5000 ms settle delay，但该 delay 不保证导航或 SPA 状态已完成。CDP Fetch guard 会逐个拦截并检查 HTTP(S)/WS(S) 子请求；DNS 解析后的私网目的地仍需 provider egress 规则才能可靠阻断 DNS rebinding。
 
 `browser_act` 当前支持版本化 ref `sN-eN`、click/fill/type/press 和可选 bounded settle delay。`browser_eval` 可执行页面脚本，现已默认关闭，并可在 `/admin` 对可信页面单独开启。
 
