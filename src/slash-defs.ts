@@ -11,6 +11,8 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommandInfo[] = [
   { name: "memory", usage: "/memory [query]", description: "List or search long-term SQLite memories", category: "memory" },
   { name: "forget", usage: "/forget <id>", description: "Delete a long-term memory by ID", category: "memory" },
   { name: "search", usage: "/search <query>", description: "Search zpi-core.wasm BM25 off-context index", category: "memory" },
+  { name: "inbox", usage: "/inbox [query]", description: "List or search emails received by Email Routing Worker", category: "memory" },
+  { name: "notify", usage: "/notify <message>", description: "Push a notification to Telegram, Bark, Feishu, and Webhook", category: "rig" },
   { name: "alarm", usage: "/alarm <delay_sec> <prompt>", description: "Schedule a one-shot Durable Object alarm", category: "alarms" },
   { name: "alarms", usage: "/alarms", description: "List configured autonomous DO alarms", category: "alarms" },
   { name: "run", usage: "/run <alarm_id>", description: "Manually trigger an existing alarm right now", category: "alarms" },

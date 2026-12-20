@@ -253,6 +253,16 @@ function connectWebSocket() {
         toast(`Alarm fired: ${msg.name}`);
         void refreshStatus();
         if (activeRoute === "/admin" && activeAdminTab === "alarms") void refreshAlarms();
+      } else if (msg.type === "email_received") {
+        appendAlarmMessage(`Inbox · ${msg.subject || "(no subject)"}`, `From: ${msg.sender || "unknown"}\n\n${msg.summary || "(stored in Edge Inbox)"}`);
+        toast(`Email received: ${msg.subject || "Inbox"}`);
+        void refreshStatus();
+        if (activeRoute === "/admin" && activeAdminTab === "storage") void refreshEmails();
+      } else if (msg.type === "webhook_fired") {
+        appendAlarmMessage(`Hook · ${msg.name || "Webhook"} (${msg.event || "event"})`, msg.text || "");
+        toast(`Webhook fired: ${msg.name || "Hook"}`);
+        void refreshStatus();
+        if (activeRoute === "/admin" && activeAdminTab === "mcp") void refreshWebhooks();
       } else if (msg.type === "session_updated") {
         void refreshStatus();
       }
@@ -324,9 +334,11 @@ function selectAdminTab(tab) {
   } else if (activeAdminTab === "storage") {
     void refreshMemories();
     void refreshActivity();
+    void refreshEmails();
   } else if (activeAdminTab === "mcp") {
     void refreshMcp();
     void refreshOAuth();
+    void refreshWebhooks();
   }
 }
 
@@ -369,7 +381,35 @@ async function refreshStatus() {
     const soulLabel = (st.config.soul_preset || "blackwall").toUpperCase();
     $("composerSoul").textContent = soulLabel;
     $("soulActiveTag").textContent = soulLabel;
-    $("composerCounts").textContent = `${st.counts.memories} mem · ${st.counts.active_schedules} alarms · ${st.counts.enabled_mcp_servers} mcp`;
+    const emailCount = st.counts.emails || 0;
+    $("composerCounts").textContent = `${st.counts.memories} mem · ${emailCount} mail · ${st.counts.active_schedules} alarms · ${st.counts.enabled_mcp_servers} mcp`;
+
+    // Show Mic button when Workers AI Whisper binding + browser MediaRecorder are available
+    const micBtn = $("micBtn");
+    if (micBtn) {
+      micBtn.hidden = !(st.capabilities?.workers_ai && typeof MediaRecorder !== "undefined");
+    }
+
+    // CF Edge Stack capability pills
+    const capStrip = $("cfCapsStrip");
+    if (capStrip && st.capabilities) {
+      capStrip.textContent = "";
+      const items = [
+        ["DO SQLite", true],
+        ["WS Hibernation", true],
+        ["Workers AI (Whisper+BGE-M3)", Boolean(st.capabilities.workers_ai)],
+        ["Browser Run", Boolean(st.capabilities.browser_run)],
+        ["R2 VFS", Boolean(st.capabilities.r2)],
+        ["Email Worker", Boolean(st.capabilities.email_worker)],
+        ["AI Gateway", Boolean(st.capabilities.ai_gateway)],
+      ];
+      for (const [label, on] of items) {
+        const pill = document.createElement("span");
+        pill.className = `cap-pill${on ? " on" : ""}`;
+        pill.textContent = `${on ? "●" : "○"} ${label}`;
+        capStrip.appendChild(pill);
+      }
+    }
 
     // Vitals in /admin -> Models
     $("vKernel").textContent = `zpi-core ${st.wasm.version}`;
@@ -398,7 +438,15 @@ async function refreshStatus() {
       $("cfgBrowserEvalEnabled").value = String(Boolean(st.config.browser_eval_enabled));
       $("cfgBrowserProvider").value = st.config.browser_provider || "cf-browser-run";
       $("cfgCdpHint").textContent = st.config.has_browser_cdp_ws_url ? "(saved, never returned)" : "(not set)";
+      if ($("cfgAiGatewayUrl")) $("cfgAiGatewayUrl").value = st.config.ai_gateway_url || "";
+      if ($("cfgAiGwTokenHint")) $("cfgAiGwTokenHint").textContent = st.config.has_ai_gateway_token ? "(saved)" : "(optional)";
+      if ($("cfgSemanticMem")) $("cfgSemanticMem").value = String(st.config.semantic_memory_enabled !== false);
+      if ($("cfgEmailAutoTriage")) $("cfgEmailAutoTriage").value = String(st.config.email_auto_triage !== false);
     }
+
+    if ($("cfgBarkHint")) $("cfgBarkHint").textContent = st.config.has_bark_url ? `(saved: ${st.config.bark_url_hint})` : "(not set)";
+    if ($("cfgFeishuHint")) $("cfgFeishuHint").textContent = st.config.has_feishu_webhook ? "(saved)" : "(not set)";
+    if ($("cfgNotifyWebhookHint")) $("cfgNotifyWebhookHint").textContent = st.config.has_notify_webhook ? "(saved)" : "(not set)";
 
     $("alarmNextMeta").textContent = st.next_alarm_at ? `Next: ${fmtTime(st.next_alarm_at)}` : "Next: none";
 
@@ -581,7 +629,91 @@ async function refreshMemories(q = "") {
     body.textContent = m.content;
     const meta = document.createElement("div");
     meta.className = "item-meta";
-    meta.textContent = `${m.tags ? `[${m.tags}] · ` : ""}updated ${fmtTime(m.updated_at)}`;
+    const modeSuffix = m.match_mode ? ` · ${m.match_mode}${m.score ? ` (${m.score})` : ""}` : "";
+    meta.textContent = `${m.tags ? `[${m.tags}] · ` : ""}updated ${fmtTime(m.updated_at)}${modeSuffix}`;
+    card.append(head, body, meta);
+    box.appendChild(card);
+  }
+}
+
+async function refreshEmails(q = "") {
+  const box = $("emailList");
+  if (!box) return;
+  const data = await apiJson(`/api/emails${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+  box.textContent = "";
+  if (!data.emails || data.emails.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.textContent = "No emails received yet. Add a Cloudflare Email Routing rule pointing to this Worker.";
+    box.appendChild(empty);
+    return;
+  }
+  for (const e of data.emails) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `#${e.id} ${e.subject}`;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn-subtle danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
+      await apiJson(`/api/emails/${e.id}`, { method: "DELETE" });
+      toast(`Deleted email #${e.id}`);
+      await Promise.all([refreshEmails($("emailSearch")?.value.trim() || ""), refreshStatus()]);
+    });
+    head.append(title, del);
+    const body = document.createElement("div");
+    body.className = "item-body";
+    body.textContent = e.ai_summary ? `[AI Triage]\n${e.ai_summary}` : (e.text_body || "(empty)").slice(0, 360);
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = `from ${e.sender} → ${e.recipient} · ${e.status} · ${fmtTime(e.received_at)}`;
+    card.append(head, body, meta);
+    box.appendChild(card);
+  }
+}
+
+async function refreshWebhooks() {
+  const box = $("webhookList");
+  if (!box) return;
+  const data = await apiJson("/api/webhooks");
+  box.textContent = "";
+  if (!data.webhooks || data.webhooks.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-line";
+    empty.textContent = "No inbound webhooks configured yet. Create one for GitHub stars/issues/PRs or custom triggers.";
+    box.appendChild(empty);
+    return;
+  }
+  for (const w of data.webhooks) {
+    const card = document.createElement("div");
+    card.className = "item-card";
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const title = document.createElement("span");
+    title.className = "item-title";
+    title.textContent = `${w.name} (${w.id})`;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn-subtle danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
+      await apiJson(`/api/webhooks/${encodeURIComponent(w.id)}`, { method: "DELETE" });
+      toast(`Deleted hook ${w.name}`);
+      await Promise.all([refreshWebhooks(), refreshStatus()]);
+    });
+    head.append(title, del);
+    const hookUrl = `${location.origin}/hooks/${encodeURIComponent(w.id)}${activeAgentId !== "primary" ? `?agent=${encodeURIComponent(activeAgentId)}` : ""}`;
+    const body = document.createElement("div");
+    body.className = "item-body";
+    body.textContent = `POST ${hookUrl}\nTemplate: ${w.prompt_template}`;
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = `triggers: ${w.trigger_count}${w.last_triggered_at ? ` · last ${fmtTime(w.last_triggered_at)}` : ""}`;
     card.append(head, body, meta);
     box.appendChild(card);
   }
@@ -1644,6 +1776,65 @@ function wireEvents() {
     if (activeAbort) activeAbort.abort();
   });
 
+  // Web PWA Voice Input (MediaRecorder -> Workers AI Whisper /api/transcribe)
+  let activeRecorder = null;
+  let activeStream = null;
+  let recordedChunks = [];
+  $("micBtn")?.addEventListener("click", async () => {
+    const btn = $("micBtn");
+    if (activeRecorder && activeRecorder.state === "recording") {
+      activeRecorder.stop();
+      return;
+    }
+    try {
+      activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordedChunks = [];
+      activeRecorder = new MediaRecorder(activeStream);
+      activeRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+      };
+      activeRecorder.onstop = async () => {
+        btn.classList.remove("recording");
+        btn.textContent = "…";
+        btn.disabled = true;
+        try {
+          activeStream?.getTracks().forEach((t) => t.stop());
+          const blob = new Blob(recordedChunks, { type: activeRecorder?.mimeType || "audio/webm" });
+          const resp = await fetch(`/api/transcribe?agent=${encodeURIComponent(activeAgentId)}`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: apiHeaders({ "Content-Type": blob.type || "audio/webm" }),
+            body: blob,
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          if (data.text) {
+            const sep = promptInput.value.trim() ? " " : "";
+            promptInput.value = `${promptInput.value}${sep}${data.text}`;
+            autoResizeTextarea();
+            promptInput.focus();
+            toast(`Transcribed (${data.language || "whisper"})`);
+          } else {
+            toast("No speech detected");
+          }
+        } catch (err) {
+          toast(err.message || "Transcription failed");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Mic";
+          activeRecorder = null;
+          activeStream = null;
+        }
+      };
+      activeRecorder.start();
+      btn.classList.add("recording");
+      btn.textContent = "Rec ■";
+      toast("Recording… click again to transcribe via Workers AI Whisper");
+    } catch (err) {
+      toast(err.message || "Microphone access denied");
+    }
+  });
+
   // Admin: Soul & Custom Commands
   $("soulForm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1696,15 +1887,21 @@ function wireEvents() {
       browser_enabled: $("cfgBrowserEnabled").value === "true",
       browser_eval_enabled: $("cfgBrowserEvalEnabled").value === "true",
       browser_provider: $("cfgBrowserProvider").value,
+      ai_gateway_url: $("cfgAiGatewayUrl")?.value.trim() || "",
+      semantic_memory_enabled: $("cfgSemanticMem")?.value !== "false",
+      email_auto_triage: $("cfgEmailAutoTriage")?.value !== "false",
     };
     const keyVal = $("cfgApiKey").value.trim();
     if (keyVal) patch.api_key = keyVal;
+    const gwTok = $("cfgAiGatewayToken")?.value.trim();
+    if (gwTok) patch.ai_gateway_token = gwTok;
     const cdpVal = $("cfgCdpUrl").value.trim();
     if (cdpVal) patch.browser_cdp_ws_url = cdpVal;
     else if ($("cfgCdpClear").checked) patch.browser_cdp_ws_url = "";
     try {
       await apiJson("/api/config", { method: "POST", body: JSON.stringify(patch) });
       $("cfgApiKey").value = "";
+      if ($("cfgAiGatewayToken")) $("cfgAiGatewayToken").value = "";
       $("cfgCdpUrl").value = "";
       $("cfgCdpClear").checked = false;
       toast("Model config saved in DO SQLite");
@@ -1788,6 +1985,27 @@ function wireEvents() {
     }
   });
   $("refreshActivityBtn").addEventListener("click", () => void refreshActivity());
+  $("reindexMemBtn")?.addEventListener("click", async () => {
+    const btn = $("reindexMemBtn");
+    btn.disabled = true;
+    try {
+      const res = await apiJson("/api/memories/reindex", { method: "POST" });
+      toast(res.workers_ai ? `Indexed ${res.indexed} / ${res.total} memories (BGE-M3)` : "Workers AI binding unavailable");
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("emailSearchBtn")?.addEventListener("click", () => void refreshEmails($("emailSearch")?.value.trim() || ""));
+  $("emailSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void refreshEmails($("emailSearch")?.value.trim() || "");
+    }
+  });
+  $("refreshEmailsBtn")?.addEventListener("click", () => void refreshEmails($("emailSearch")?.value.trim() || ""));
 
   // Admin: MCP Links
   $("mcpForm").addEventListener("submit", async (e) => {
@@ -1829,6 +2047,67 @@ function wireEvents() {
       $("oauthCreatedSecret").textContent = `Client ID: ${res.client_id} | Secret: ${res.client_secret || "(public)"}`;
       toast("Manual OAuth client created — copy secret now");
       void refreshOAuth();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Admin: Outbound Push Channels & Inbound Event Webhooks
+  $("notifyForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const patch = {};
+    if ($("cfgClearNotify")?.checked) {
+      patch.bark_url = "";
+      patch.feishu_webhook_url = "";
+      patch.notify_webhook_url = "";
+    } else {
+      const bark = $("cfgBarkUrl")?.value.trim();
+      const feishu = $("cfgFeishuUrl")?.value.trim();
+      const generic = $("cfgNotifyWebhookUrl")?.value.trim();
+      if (bark) patch.bark_url = bark;
+      if (feishu) patch.feishu_webhook_url = feishu;
+      if (generic) patch.notify_webhook_url = generic;
+    }
+    try {
+      await apiJson("/api/config", { method: "POST", body: JSON.stringify(patch) });
+      if ($("cfgBarkUrl")) $("cfgBarkUrl").value = "";
+      if ($("cfgFeishuUrl")) $("cfgFeishuUrl").value = "";
+      if ($("cfgNotifyWebhookUrl")) $("cfgNotifyWebhookUrl").value = "";
+      if ($("cfgClearNotify")) $("cfgClearNotify").checked = false;
+      toast("Push channels saved in DO SQLite");
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("testNotifyBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/notify/test", { method: "POST", body: JSON.stringify({}) });
+      if (res.sent?.length) toast(`Test push sent: ${res.sent.join(", ")}`);
+      else if (res.failed?.length) toast(`Push failed: ${res.failed.map((f) => `${f.channel} (${f.error})`).join(", ")}`);
+      else toast("No push channels configured yet");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("webhookForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await apiJson("/api/webhooks", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("whName").value.trim(),
+          prompt_template: $("whTemplate").value.trim(),
+        }),
+      });
+      $("whName").value = "";
+      $("whTemplate").value = "";
+      const hookUrl = `${location.origin}/hooks/${encodeURIComponent(res.webhook.id)}`;
+      $("webhookCreatedHint").textContent = `URL: ${hookUrl} | Secret: ${res.secret}`;
+      toast("Inbound hook created — copy secret now");
+      await Promise.all([refreshWebhooks(), refreshStatus()]);
     } catch (err) {
       toast(err.message);
     }

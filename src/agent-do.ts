@@ -14,7 +14,23 @@ import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "./browser-c
 import { runEdgeShellWasm } from "./edge-shell-host.ts";
 import { closeBrowserRunSession, earliestAlarmTime, runtimeJobRetryDelay } from "./runtime-jobs.ts";
 import edgeShellWasm from "./vendor/edge-shell.wasm";
-import { sendTelegramMessage } from "./telegram.ts";
+import { applyAiGatewayToRequest, normalizeGatewayBaseUrl } from "./ai-gateway.ts";
+import {
+  embedTextsWithBgeM3,
+  packEmbedding,
+  rankHybridMemories,
+  type MemoryWithEmbedding,
+  type RankedMemory,
+} from "./workers-ai.ts";
+import {
+  dispatchNotifications,
+  expandWebhookPrompt,
+  summarizeInboundWebhookPayload,
+  validateOptionalWebhookUrl,
+  verifyGitHubHmacSha256,
+  type NotifyDispatchResult,
+} from "./notify.ts";
+import type { ParsedEmail } from "./email-parser.ts";
 import { DEFAULT_SOUL_PRESET, DEFAULT_SYSTEM_PROMPT, SOUL_PRESETS, getSoulPreset } from "./soul.ts";
 import { BUILTIN_SLASH_COMMANDS, parseSlashInput, sanitizeAgentSlug } from "./slash-defs.ts";
 import {
@@ -30,6 +46,7 @@ import type {
   AgentRunState,
   AgentStatus,
   CustomCommandRow,
+  EmailRow,
   Env,
   McpServerRow,
   MemoryRow,
@@ -37,6 +54,7 @@ import type {
   OAuthTokenPublic,
   PublicAgentConfig,
   PublicMcpServer,
+  PublicWebhook,
   ScheduleRow,
   SessionStatsSummary,
   SlashCommandInfo,
@@ -146,6 +164,41 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
   { name: "browser_screenshot", description: "Capture the current page viewport as JPEG data for visual inspection.", parameters: { type: "object", properties: {}, additionalProperties: false } },
   { name: "browser_close", description: "Close the current remote browser CDP connection.", parameters: { type: "object", properties: {}, additionalProperties: false } },
   { name: "browser_eval", description: "Evaluate a JavaScript expression in the current remote page. Use only for trusted pages and necessary inspection.", parameters: { type: "object", properties: { expression: { type: "string", maxLength: 4000 } }, required: ["expression"], additionalProperties: false } },
+  {
+    name: "email_list",
+    description: "List or search recent emails received by this agent's Cloudflare Email Routing inbox.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional keyword filter across sender, subject, body, and summary" },
+        limit: { type: "integer", minimum: 1, maximum: 30 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "email_read",
+    description: "Read the full parsed body, metadata, and AI summary of a received email by its numeric ID.",
+    parameters: {
+      type: "object",
+      properties: { id: { type: "integer", minimum: 1 } },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "notify_send",
+    description: "Send a push notification to all configured outbound channels (Telegram, Bark iOS push, Feishu/Lark bot, and custom Webhook).",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short notification title" },
+        body: { type: "string", description: "Notification body text" },
+      },
+      required: ["title", "body"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const INBOUND_MCP_TOOLS: ZpiToolDefinition[] = [
@@ -192,6 +245,18 @@ const INBOUND_MCP_TOOLS: ZpiToolDefinition[] = [
         interval_seconds: { type: "integer", minimum: 0 },
       },
       required: ["name", "prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "erebus_email_list",
+    description: "List or search recent emails stored in Erebus's Cloudflare Email Routing inbox.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 30 },
+      },
       additionalProperties: false,
     },
   },
@@ -366,7 +431,35 @@ export class ErebusAgent extends DurableObject<Env> {
           created_at INTEGER NOT NULL,
           last_used_at INTEGER
         );
+        CREATE TABLE IF NOT EXISTS emails (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          message_id TEXT NOT NULL DEFAULT '',
+          sender TEXT NOT NULL,
+          recipient TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          text_body TEXT NOT NULL DEFAULT '',
+          attachments_json TEXT NOT NULL DEFAULT '[]',
+          received_at INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'stored',
+          ai_summary TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails(received_at DESC);
+        CREATE TABLE IF NOT EXISTS webhooks (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          secret TEXT NOT NULL,
+          prompt_template TEXT NOT NULL DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          last_triggered_at INTEGER,
+          trigger_count INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL
+        );
       `);
+      // Safe online migration for hybrid semantic memory embeddings.
+      const memCols = this.sql.exec<{ name: string }>("PRAGMA table_info(memories)").toArray();
+      if (!memCols.some((c) => c.name === "embedding")) {
+        this.sql.exec("ALTER TABLE memories ADD COLUMN embedding BLOB");
+      }
       // Constructor initialization runs for fetch, RPC, WebSocket and alarm entrypoints.
       // Recompute the platform's single alarm from durable rows after eviction/deploy.
       await this.reconcileAlarm();
@@ -543,6 +636,13 @@ export class ErebusAgent extends DurableObject<Env> {
       browser_eval_enabled: false,
       browser_provider: this.env.CDP_WS_URL && !this.env.BROWSER ? "custom-cdp" : "cf-browser-run",
       browser_cdp_ws_url: this.env.CDP_WS_URL || "",
+      ai_gateway_url: this.env.AI_GATEWAY_URL || "",
+      ai_gateway_token: this.env.AI_GATEWAY_TOKEN || "",
+      bark_url: "",
+      feishu_webhook_url: "",
+      notify_webhook_url: "",
+      email_auto_triage: true,
+      semantic_memory_enabled: Boolean(this.env.AI),
     };
     if (!raw) return defaults;
     try {
@@ -578,6 +678,13 @@ export class ErebusAgent extends DurableObject<Env> {
         browser_eval_enabled: parsed.browser_eval_enabled === true,
         browser_provider: parsed.browser_provider === "custom-cdp" ? "custom-cdp" : (parsed.browser_provider === "cf-browser-run" ? "cf-browser-run" : defaults.browser_provider),
         browser_cdp_ws_url: storedCdpUrl || defaults.browser_cdp_ws_url,
+        ai_gateway_url: parsed.ai_gateway_url ?? defaults.ai_gateway_url,
+        ai_gateway_token: parsed.ai_gateway_token ?? defaults.ai_gateway_token,
+        bark_url: parsed.bark_url ?? defaults.bark_url,
+        feishu_webhook_url: parsed.feishu_webhook_url ?? defaults.feishu_webhook_url,
+        notify_webhook_url: parsed.notify_webhook_url ?? defaults.notify_webhook_url,
+        email_auto_triage: parsed.email_auto_triage ?? defaults.email_auto_triage,
+        semantic_memory_enabled: parsed.semantic_memory_enabled ?? defaults.semantic_memory_enabled,
       };
     } catch {
       return defaults;
@@ -585,13 +692,36 @@ export class ErebusAgent extends DurableObject<Env> {
   }
 
   private toPublicConfig(cfg: AgentConfig): PublicAgentConfig {
-    const { api_key, browser_cdp_ws_url, ...rest } = cfg;
+    const {
+      api_key,
+      browser_cdp_ws_url,
+      ai_gateway_token,
+      bark_url,
+      feishu_webhook_url,
+      notify_webhook_url,
+      ...rest
+    } = cfg;
     return {
       ...rest,
       has_api_key: Boolean(api_key),
       api_key_hint: maskKey(api_key),
       has_browser_cdp_ws_url: Boolean(browser_cdp_ws_url),
+      has_ai_gateway_token: Boolean(ai_gateway_token),
+      has_bark_url: Boolean(bark_url),
+      bark_url_hint: bark_url ? maskKey(bark_url) : "",
+      has_feishu_webhook: Boolean(feishu_webhook_url),
+      has_notify_webhook: Boolean(notify_webhook_url),
     };
+  }
+
+  private runSseTransport(
+    cfg: AgentConfig,
+    req: Parameters<typeof fetchSseTransport>[0],
+    onChunk: Parameters<typeof fetchSseTransport>[1],
+    options?: Parameters<typeof fetchSseTransport>[2],
+  ): Promise<void> {
+    const routed = applyAiGatewayToRequest(req, cfg.provider, cfg.ai_gateway_url, cfg.ai_gateway_token);
+    return fetchSseTransport(routed, onChunk, options);
   }
 
   private loadSnapshot(): ZpiSessionState | null {
@@ -774,17 +904,17 @@ export class ErebusAgent extends DurableObject<Env> {
         const content = String(args.content || "").trim();
         const tags = String(args.tags || "").trim();
         if (!title || !content) return { output: "title and content are required", is_error: true };
-        const row = this.saveMemory(title, content, tags);
+        const row = await this.saveMemory(title, content, tags);
         return { output: `Saved memory #${row.id}: ${row.title}`, hint: "memory_save" };
       }
       case "memory_search": {
         const query = String(args.query || "").trim();
         const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
-        const rows = this.searchMemories(query, limit);
+        const rows = await this.searchMemories(query, limit);
         if (rows.length === 0) return { output: "(no matching memories)", hint: "memory_search" };
         return {
           output: rows
-            .map((m) => `#${m.id} ${m.title}${m.tags ? ` [${m.tags}]` : ""}\n${m.content}`)
+            .map((m) => `#${m.id} ${m.title}${m.tags ? ` [${m.tags}]` : ""}${m.match_mode ? ` (${m.match_mode})` : ""}\n${m.content}`)
             .join("\n---\n"),
           hint: "memory_search",
         };
@@ -851,6 +981,53 @@ export class ErebusAgent extends DurableObject<Env> {
       case "current_time": {
         const now = Date.now();
         return { output: JSON.stringify({ iso: new Date(now).toISOString(), epoch_ms: now }) };
+      }
+      case "email_list": {
+        const query = String(args.query || "").trim();
+        const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 30);
+        const rows = this.listEmails(limit, query);
+        if (rows.length === 0) return { output: "(no matching emails in inbox)", hint: "email_list" };
+        return {
+          output: rows
+            .map(
+              (e) =>
+                `#${e.id} [${new Date(e.received_at).toISOString()}] From: ${e.sender} · Subject: ${e.subject}${e.ai_summary ? `\nSummary: ${e.ai_summary.slice(0, 280)}` : `\nPreview: ${e.text_body.slice(0, 200)}`}`,
+            )
+            .join("\n---\n"),
+          hint: "email_list",
+        };
+      }
+      case "email_read": {
+        const id = Number(args.id);
+        const row = this.getEmail(id);
+        if (!row) return { output: `Email #${id} not found`, is_error: true };
+        return {
+          output: [
+            `Email #${row.id}`,
+            `From: ${row.sender}`,
+            `To: ${row.recipient}`,
+            `Received: ${new Date(row.received_at).toISOString()}`,
+            `Subject: ${row.subject}`,
+            row.ai_summary ? `\n[AI Triage Summary]\n${row.ai_summary}` : "",
+            `\n[Body]\n${row.text_body || "(empty body)"}`,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          hint: "email_read",
+        };
+      }
+      case "notify_send": {
+        const title = String(args.title || "").trim() || "Erebus";
+        const body = String(args.body || "").trim();
+        if (!body) return { output: "body is required", is_error: true };
+        const res = await this.dispatchNotification(title, body, "tool");
+        if (res.sent.length === 0 && res.failed.length === 0) {
+          return { output: "No outbound notification channels configured (set Telegram, Bark, Feishu, or Webhook in /admin).", is_error: true };
+        }
+        return {
+          output: `Notification dispatched: sent=[${res.sent.join(", ")}]${res.failed.length ? ` failed=${JSON.stringify(res.failed)}` : ""}`,
+          is_error: res.sent.length === 0,
+        };
       }
       default:
         return { output: `Unknown tool: ${call.name}`, is_error: true };
@@ -1055,11 +1232,7 @@ export class ErebusAgent extends DurableObject<Env> {
         ts: now,
       });
 
-      const cfg = this.loadConfig();
-      const chatId = cfg.telegram_chat_id || this.env.TELEGRAM_ALLOWED_CHAT_ID || "";
-      if (this.env.TELEGRAM_BOT_TOKEN && chatId) {
-        await sendTelegramMessage(this.env.TELEGRAM_BOT_TOKEN, chatId, `⏰ [Erebus · ${job.name}]\n\n${res.text}`);
-      }
+      await this.dispatchNotification(`⏰ [Erebus · ${job.name}]`, res.text || "(empty reply)", "alarm");
       return { ok: true, text: res.text };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1197,13 +1370,27 @@ export class ErebusAgent extends DurableObject<Env> {
       case "status": {
         const st = await this.getStatus();
         const nextStr = st.next_alarm_at ? new Date(st.next_alarm_at).toISOString() : "none";
+        const caps = st.capabilities;
+        const capTags = caps
+          ? [
+              caps.workers_ai ? "Workers AI (Whisper+BGE-M3)" : null,
+              caps.browser_run ? "Browser Run" : null,
+              caps.r2 ? "R2" : null,
+              caps.email_worker ? "Email Worker" : null,
+              caps.ai_gateway ? "AI Gateway" : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : "DO SQLite";
         const lines = [
           `DO Instance: \`${st.agent_id}\` · State: \`${st.state}\``,
           `Kernel: \`zpi-core.wasm ${st.wasm.version}\` (${st.wasm.target})`,
           `Model: \`${st.config.provider} / ${st.config.model}\` · Thinking: \`${st.config.thinking_level}\``,
           `Soul: \`${st.config.soul_preset}\` · Context Mode: \`${st.config.context_mode}\``,
-          `SQLite Vault: **${st.counts.memories}** memories · **${st.counts.active_schedules}** active alarms · **${st.counts.enabled_mcp_servers}** MCP rigs`,
-          `Next Alarm: \`${nextStr}\` · Live WS Clients: **${st.ws_clients}**`,
+          `CF Edge Stack: ${capTags || "DO SQLite"}`,
+          `SQLite Vault: **${st.counts.memories}** memories (${st.counts.indexed_memories ?? 0} semantic) · **${st.counts.emails ?? 0}** emails · **${st.counts.active_schedules}** alarms · **${st.counts.webhooks ?? 0}** webhooks · **${st.counts.enabled_mcp_servers}** MCP`,
+          `Push Channels: ${caps?.channels.length ? caps.channels.map((c) => `\`${c}\``).join(", ") : "none"} · Live WS: **${st.ws_clients}**`,
+          `Next Alarm: \`${nextStr}\``,
         ];
         return { handled: true, kind: "reply", title: "SYSTEM TELEMETRY", text: lines.join("\n") };
       }
@@ -1318,7 +1505,7 @@ export class ErebusAgent extends DurableObject<Env> {
         if (!title || !content) {
           return { handled: true, kind: "reply", title: "USAGE", text: "Provide both title and content." };
         }
-        const row = this.saveMemory(title, content, "slash");
+        const row = await this.saveMemory(title, content, "slash");
         return {
           handled: true,
           kind: "reply",
@@ -1329,7 +1516,7 @@ export class ErebusAgent extends DurableObject<Env> {
       }
 
       case "memory": {
-        const rows = args ? this.searchMemories(args, 15) : this.listMemories(15);
+        const rows = args ? await this.searchMemories(args, 15) : this.listMemories(15);
         if (rows.length === 0) {
           return {
             handled: true,
@@ -1338,7 +1525,12 @@ export class ErebusAgent extends DurableObject<Env> {
             text: args ? `No memories matching \`${args}\`.` : "Vault is empty. Use `/remember <title> :: <content>`.",
           };
         }
-        const text = rows.map((m) => `- **#${m.id} ${m.title}**${m.tags ? ` \`[${m.tags}]\`` : ""}: ${m.content}`).join("\n");
+        const text = rows
+          .map((m) => {
+            const modeTag = "match_mode" in m && m.match_mode ? ` *(${m.match_mode})*` : "";
+            return `- **#${m.id} ${m.title}**${m.tags ? ` \`[${m.tags}]\`` : ""}${modeTag}: ${m.content}`;
+          })
+          .join("\n");
         return { handled: true, kind: "reply", title: `MEMORY VAULT (${rows.length})`, text };
       }
 
@@ -1363,6 +1555,53 @@ export class ErebusAgent extends DurableObject<Env> {
         }
         const out = await this.searchContextIndex(args);
         return { handled: true, kind: "reply", title: `BM25 INDEX // "${args}"`, text: out };
+      }
+
+      case "inbox": {
+        const rows = this.listEmails(12, args);
+        if (rows.length === 0) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "EDGE EMAIL INBOX",
+            text: args
+              ? `No emails matching \`${args}\`.`
+              : "Inbox is empty. Bind a Cloudflare Email Routing rule to this Worker to receive emails autonomously.",
+          };
+        }
+        const text = rows
+          .map((e) => {
+            const snippet = (e.ai_summary || e.text_body || "").replace(/\s+/g, " ").slice(0, 140);
+            return `- **#${e.id} ${e.subject}** · \`${e.sender}\` · ${new Date(e.received_at).toISOString().slice(0, 16).replace("T", " ")}\n  ${snippet}`;
+          })
+          .join("\n");
+        return { handled: true, kind: "reply", title: `EDGE INBOX (${rows.length})`, text };
+      }
+
+      case "notify": {
+        if (!args) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "USAGE",
+            text: "`/notify <message>` pushes an alert to all configured channels (Telegram, Bark, Feishu, Webhook).",
+          };
+        }
+        const res = await this.dispatchNotification(`Erebus (${this.getAgentId()})`, args, "slash");
+        if (res.sent.length === 0 && res.failed.length === 0) {
+          return {
+            handled: true,
+            kind: "reply",
+            title: "NO CHANNELS",
+            text: "No push channels configured yet. Configure Telegram, Bark, Feishu, or Webhook in `/admin` → MCP & Bridges.",
+          };
+        }
+        return {
+          handled: true,
+          kind: "reply",
+          title: "NOTIFICATION DISPATCHED",
+          text: `Sent: ${res.sent.length ? res.sent.map((c) => `\`${c}\``).join(", ") : "none"}${res.failed.length ? `\nFailed: ${res.failed.map((f) => `\`${f.channel}\` (${f.error})`).join(", ")}` : ""}`,
+        };
       }
 
       case "alarm": {
@@ -1557,11 +1796,19 @@ export class ErebusAgent extends DurableObject<Env> {
     const cfg = this.loadConfig();
     const snap = this.loadSnapshot();
     const memCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM memories").one().c;
+    const indexedMemCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM memories WHERE embedding IS NOT NULL").one().c;
+    const emailCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM emails").one().c;
+    const webhookCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM webhooks WHERE enabled = 1").one().c;
     const schedCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM schedules WHERE enabled = 1").one().c;
     const mcpCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM mcp_servers WHERE enabled = 1").one().c;
     const cmdCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM custom_commands").one().c;
     const revCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM soul_revisions").one().c;
     const nextAlarm = await this.ctx.storage.getAlarm();
+    const channels: string[] = [];
+    if (this.env.TELEGRAM_BOT_TOKEN && (cfg.telegram_chat_id || this.env.TELEGRAM_ALLOWED_CHAT_ID)) channels.push("telegram");
+    if (cfg.bark_url) channels.push("bark");
+    if (cfg.feishu_webhook_url) channels.push("feishu");
+    if (cfg.notify_webhook_url) channels.push("webhook");
 
     let stats: SessionStatsSummary | null = null;
     if (snap) {
@@ -1609,10 +1856,21 @@ export class ErebusAgent extends DurableObject<Env> {
       config: this.toPublicConfig(cfg),
       counts: {
         memories: memCount,
+        indexed_memories: indexedMemCount,
+        emails: emailCount,
+        webhooks: webhookCount,
         active_schedules: schedCount,
         enabled_mcp_servers: mcpCount,
         custom_commands: cmdCount,
         soul_revisions: revCount,
+      },
+      capabilities: {
+        workers_ai: Boolean(this.env.AI),
+        browser_run: Boolean(this.env.BROWSER),
+        r2: Boolean(this.env.EREBUS_R2),
+        email_worker: true,
+        ai_gateway: Boolean(cfg.ai_gateway_url),
+        channels,
       },
       next_alarm_at: nextAlarm,
       stats,
@@ -1645,6 +1903,18 @@ export class ErebusAgent extends DurableObject<Env> {
     if (patch.browser_cdp_ws_url?.trim()) {
       validateCdpEndpoint(patch.browser_cdp_ws_url.trim(), { allowQuery: false });
     }
+    const cleanGatewayUrl =
+      patch.ai_gateway_url !== undefined ? normalizeGatewayBaseUrl(patch.ai_gateway_url) : undefined;
+    const cleanBarkUrl =
+      patch.bark_url !== undefined ? validateOptionalWebhookUrl(patch.bark_url, "Bark URL") : undefined;
+    const cleanFeishuUrl =
+      patch.feishu_webhook_url !== undefined
+        ? validateOptionalWebhookUrl(patch.feishu_webhook_url, "Feishu webhook URL")
+        : undefined;
+    const cleanNotifyUrl =
+      patch.notify_webhook_url !== undefined
+        ? validateOptionalWebhookUrl(patch.notify_webhook_url, "Notify webhook URL")
+        : undefined;
     const cur = this.loadConfig();
     const nextProvider = patch.provider ?? cur.provider;
     let nextPreset: SoulPresetId = patch.soul_preset ?? cur.soul_preset;
@@ -1688,6 +1958,14 @@ export class ErebusAgent extends DurableObject<Env> {
       browser_eval_enabled: patch.browser_eval_enabled ?? cur.browser_eval_enabled ?? false,
       browser_provider: patch.browser_provider ?? cur.browser_provider ?? (this.env.BROWSER ? "cf-browser-run" : "custom-cdp"),
       browser_cdp_ws_url: patch.browser_cdp_ws_url !== undefined ? patch.browser_cdp_ws_url.trim() : (cur.browser_cdp_ws_url || this.env.CDP_WS_URL || ""),
+      ai_gateway_url: cleanGatewayUrl !== undefined ? cleanGatewayUrl : (cur.ai_gateway_url || ""),
+      ai_gateway_token:
+        patch.ai_gateway_token !== undefined ? patch.ai_gateway_token.trim() : (cur.ai_gateway_token || ""),
+      bark_url: cleanBarkUrl !== undefined ? cleanBarkUrl : (cur.bark_url || ""),
+      feishu_webhook_url: cleanFeishuUrl !== undefined ? cleanFeishuUrl : (cur.feishu_webhook_url || ""),
+      notify_webhook_url: cleanNotifyUrl !== undefined ? cleanNotifyUrl : (cur.notify_webhook_url || ""),
+      email_auto_triage: patch.email_auto_triage ?? cur.email_auto_triage ?? true,
+      semantic_memory_enabled: patch.semantic_memory_enabled ?? cur.semantic_memory_enabled ?? Boolean(this.env.AI),
     };
     this.setKv("config", JSON.stringify(next));
 
@@ -1793,7 +2071,7 @@ export class ErebusAgent extends DurableObject<Env> {
       const res = await session.compact({
         force: true,
         instructions: instructions || undefined,
-        transport: (req, onChunk) => fetchSseTransport(req, onChunk, { retries: 2 }),
+        transport: (req, onChunk) => this.runSseTransport(cfg, req, onChunk, { retries: 2 }),
       });
       this.saveSnapshot(session);
       this.logActivity("session", `Compacted context (${res.before_messages ?? 0} -> ${res.after_messages ?? 0} msgs)`);
@@ -1823,17 +2101,32 @@ export class ErebusAgent extends DurableObject<Env> {
       .toArray();
   }
 
-  saveMemory(title: string, content: string, tags = ""): MemoryRow {
+  private async computeMemoryEmbedding(title: string, content: string, tags: string): Promise<Uint8Array | null> {
+    const cfg = this.loadConfig();
+    if (!this.env.AI || cfg.semantic_memory_enabled === false) return null;
+    try {
+      const text = `${title}\n${tags ? `[${tags}]\n` : ""}${content}`;
+      const [vec] = await embedTextsWithBgeM3(this.env.AI, [text]);
+      return vec && vec.length > 0 ? packEmbedding(vec) : null;
+    } catch (err) {
+      this.logActivity("warn", "Workers AI embedding skipped", err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  async saveMemory(title: string, content: string, tags = ""): Promise<MemoryRow> {
     const now = Date.now();
+    const embBlob = await this.computeMemoryEmbedding(title, content, tags);
     const existing = this.sql
       .exec<{ id: number }>("SELECT id FROM memories WHERE lower(title) = lower(?) LIMIT 1", title)
       .toArray();
     if (existing.length > 0) {
       this.sql.exec(
-        "UPDATE memories SET content = ?, tags = ?, updated_at = ? WHERE id = ?",
+        "UPDATE memories SET content = ?, tags = ?, updated_at = ?, embedding = ? WHERE id = ?",
         content,
         tags,
         now,
+        embBlob,
         existing[0].id,
       );
       return this.sql
@@ -1842,31 +2135,324 @@ export class ErebusAgent extends DurableObject<Env> {
     }
     const inserted = this.sql
       .exec<MemoryRow>(
-        "INSERT INTO memories (title, content, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?) RETURNING id, title, content, tags, created_at, updated_at",
+        "INSERT INTO memories (title, content, tags, created_at, updated_at, embedding) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, title, content, tags, created_at, updated_at",
         title,
         content,
         tags,
         now,
         now,
+        embBlob,
       )
       .one();
-    this.logActivity("memory", `Saved memory "${title}"`);
+    this.logActivity("memory", `Saved memory "${title}"${embBlob ? " (+BGE-M3)" : ""}`);
     return inserted;
   }
 
-  searchMemories(query: string, limit = 20): MemoryRow[] {
+  async searchMemories(query: string, limit = 20): Promise<RankedMemory[]> {
     const q = query.trim();
-    if (!q) return this.listMemories(limit);
-    const pat = `%${q}%`;
-    return this.sql
-      .exec<MemoryRow>(
-        "SELECT id, title, content, tags, created_at, updated_at FROM memories WHERE title LIKE ? OR content LIKE ? OR tags LIKE ? ORDER BY updated_at DESC LIMIT ?",
-        pat,
-        pat,
-        pat,
-        Math.min(Math.max(limit, 1), 100),
+    const capped = Math.min(Math.max(limit, 1), 100);
+    if (!q) return this.listMemories(capped);
+
+    const cfg = this.loadConfig();
+    const allRows = this.sql
+      .exec<MemoryWithEmbedding>(
+        "SELECT id, title, content, tags, created_at, updated_at, embedding FROM memories ORDER BY updated_at DESC LIMIT 500",
       )
       .toArray();
+
+    let queryVec: Float32Array | null = null;
+    if (this.env.AI && cfg.semantic_memory_enabled !== false && allRows.some((r) => Boolean(r.embedding))) {
+      try {
+        const [vec] = await embedTextsWithBgeM3(this.env.AI, [q]);
+        if (vec && vec.length > 0) queryVec = vec;
+      } catch (err) {
+        this.logActivity("warn", "Workers AI query embedding fallback", err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    return rankHybridMemories(q, allRows, queryVec, capped);
+  }
+
+  async reindexMemoryEmbeddings(): Promise<{ indexed: number; total: number; workers_ai: boolean }> {
+    const total = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM memories").one().c;
+    if (!this.env.AI) return { indexed: 0, total, workers_ai: false };
+    const missing = this.sql
+      .exec<MemoryRow>("SELECT id, title, content, tags, created_at, updated_at FROM memories WHERE embedding IS NULL ORDER BY updated_at DESC LIMIT 50")
+      .toArray();
+    if (missing.length === 0) return { indexed: 0, total, workers_ai: true };
+
+    const texts = missing.map((m) => `${m.title}\n${m.tags ? `[${m.tags}]\n` : ""}${m.content}`);
+    const vectors = await embedTextsWithBgeM3(this.env.AI, texts);
+    let indexed = 0;
+    for (let i = 0; i < missing.length && i < vectors.length; i++) {
+      if (vectors[i] && vectors[i].length > 0) {
+        this.sql.exec("UPDATE memories SET embedding = ? WHERE id = ?", packEmbedding(vectors[i]), missing[i].id);
+        indexed += 1;
+      }
+    }
+    this.logActivity("memory", `Indexed ${indexed} memory embedding(s) via Workers AI BGE-M3`);
+    return { indexed, total, workers_ai: true };
+  }
+
+  // --- Unified Outbound Notifications ---
+  async dispatchNotification(title: string, body: string, source = "system"): Promise<NotifyDispatchResult> {
+    const cfg = this.loadConfig();
+    const res = await dispatchNotifications(
+      {
+        telegramBotToken: this.env.TELEGRAM_BOT_TOKEN,
+        telegramChatId: cfg.telegram_chat_id || this.env.TELEGRAM_ALLOWED_CHAT_ID || "",
+        barkUrl: cfg.bark_url,
+        feishuWebhookUrl: cfg.feishu_webhook_url,
+        notifyWebhookUrl: cfg.notify_webhook_url,
+      },
+      { title, body, source, agentId: this.getAgentId() },
+    );
+    if (res.sent.length > 0 || res.failed.length > 0) {
+      this.logActivity(
+        "notify",
+        `Push (${source}): sent=[${res.sent.join(",")}]${res.failed.length ? ` failed=[${res.failed.map((f) => f.channel).join(",")}]` : ""}`,
+        title.slice(0, 140),
+      );
+    }
+    return res;
+  }
+
+  // --- Edge Email Inbox (Cloudflare Email Routing Worker) ---
+  listEmails(limit = 30, query = ""): EmailRow[] {
+    const capped = Math.min(Math.max(limit, 1), 100);
+    const q = query.trim();
+    if (!q) {
+      return this.sql
+        .exec<EmailRow>(
+          "SELECT id, message_id, sender, recipient, subject, text_body, attachments_json, received_at, status, ai_summary FROM emails ORDER BY received_at DESC LIMIT ?",
+          capped,
+        )
+        .toArray();
+    }
+    const pat = `%${q}%`;
+    return this.sql
+      .exec<EmailRow>(
+        "SELECT id, message_id, sender, recipient, subject, text_body, attachments_json, received_at, status, ai_summary FROM emails WHERE sender LIKE ? OR subject LIKE ? OR text_body LIKE ? OR ai_summary LIKE ? ORDER BY received_at DESC LIMIT ?",
+        pat,
+        pat,
+        pat,
+        pat,
+        capped,
+      )
+      .toArray();
+  }
+
+  getEmail(id: number): EmailRow | null {
+    return (
+      this.sql
+        .exec<EmailRow>(
+          "SELECT id, message_id, sender, recipient, subject, text_body, attachments_json, received_at, status, ai_summary FROM emails WHERE id = ?",
+          id,
+        )
+        .toArray()[0] || null
+    );
+  }
+
+  deleteEmail(id: number): boolean {
+    const existing = this.sql.exec<{ id: number }>("SELECT id FROM emails WHERE id = ?", id).toArray();
+    if (existing.length === 0) return false;
+    this.sql.exec("DELETE FROM emails WHERE id = ?", id);
+    this.logActivity("email", `Deleted email #${id}`);
+    return true;
+  }
+
+  async ingestEmail(parsed: ParsedEmail): Promise<EmailRow> {
+    const now = Date.now();
+    const row = this.sql
+      .exec<EmailRow>(
+        "INSERT INTO emails (message_id, sender, recipient, subject, text_body, attachments_json, received_at, status, ai_summary) VALUES (?, ?, ?, ?, ?, ?, ?, 'stored', '') RETURNING id, message_id, sender, recipient, subject, text_body, attachments_json, received_at, status, ai_summary",
+        parsed.message_id || "",
+        parsed.from || "unknown",
+        parsed.to || "",
+        parsed.subject || "(no subject)",
+        parsed.text || parsed.html_excerpt || "",
+        JSON.stringify(parsed.attachments || []),
+        now,
+      )
+      .one();
+    // Keep latest 100 emails per DO shard to stay compact.
+    this.sql.exec("DELETE FROM emails WHERE id NOT IN (SELECT id FROM emails ORDER BY received_at DESC LIMIT 100)");
+    this.logActivity("email", `Received email #${row.id}: ${row.subject}`, `From: ${row.sender}`);
+
+    let aiSummary = "";
+    const cfg = this.loadConfig();
+    if (cfg.email_auto_triage !== false && cfg.api_key && !this.turnBusy) {
+      try {
+        const triagePrompt = [
+          `[Autonomous Email Triage — Email #${row.id}]`,
+          `From: ${row.sender}`,
+          `To: ${row.recipient}`,
+          `Subject: ${row.subject}`,
+          parsed.attachments.length > 0
+            ? `Attachments: ${parsed.attachments.map((a) => `${a.filename} (${a.content_type})`).join(", ")}`
+            : "",
+          "",
+          "Body:",
+          (row.text_body || "(empty)").slice(0, 6000),
+          "",
+          "Concisely summarize this email (3–5 bullet points max), highlight any verification codes, deadlines, or required actions. If it contains durable facts worth remembering long-term, call memory_save.",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const res = await this.runPrompt(triagePrompt, "email");
+        aiSummary = res.text.slice(0, 2000);
+        this.sql.exec("UPDATE emails SET status = 'triaged', ai_summary = ? WHERE id = ?", aiSummary, row.id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.sql.exec("UPDATE emails SET status = 'triage_error', ai_summary = ? WHERE id = ?", `Error: ${msg}`, row.id);
+        this.logActivity("error", `Email #${row.id} triage failed`, msg);
+      }
+    }
+
+    const updated = this.getEmail(row.id) || row;
+    this.broadcastWs({
+      type: "email_received",
+      id: updated.id,
+      sender: updated.sender,
+      subject: updated.subject,
+      summary: updated.ai_summary,
+      ts: now,
+    });
+
+    const pushBody = updated.ai_summary
+      ? `From: ${updated.sender}\n\n${updated.ai_summary}`
+      : `From: ${updated.sender}\n\n${updated.text_body.slice(0, 500)}`;
+    await this.dispatchNotification(`✉️ [Erebus Inbox] ${updated.subject}`, pushBody, "email");
+    return updated;
+  }
+
+  // --- Inbound Event Webhooks (/hooks/:id) ---
+  listWebhooks(): PublicWebhook[] {
+    return this.sql
+      .exec<{
+        id: string;
+        name: string;
+        prompt_template: string;
+        enabled: number;
+        last_triggered_at: number | null;
+        trigger_count: number;
+        created_at: number;
+      }>(
+        "SELECT id, name, prompt_template, enabled, last_triggered_at, trigger_count, created_at FROM webhooks ORDER BY created_at DESC LIMIT 50",
+      )
+      .toArray()
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        prompt_template: r.prompt_template,
+        enabled: r.enabled === 1,
+        last_triggered_at: r.last_triggered_at,
+        trigger_count: r.trigger_count,
+        created_at: r.created_at,
+      }));
+  }
+
+  createWebhook(input: { name: string; prompt_template?: string }): { webhook: PublicWebhook; secret: string } {
+    const cleanName = input.name.trim().slice(0, 64);
+    if (!cleanName) throw new Error("Webhook name is required");
+    const id = randomToken("wh", 8);
+    const secret = randomToken("erbwh", 24);
+    const template = (input.prompt_template || "").trim().slice(0, 2000) ||
+      "Summarize this incoming {{event}} webhook event concisely and extract any action items:\n\n{{payload}}";
+    const now = Date.now();
+    this.sql.exec(
+      "INSERT INTO webhooks (id, name, secret, prompt_template, enabled, last_triggered_at, trigger_count, created_at) VALUES (?, ?, ?, ?, 1, NULL, 0, ?)",
+      id,
+      cleanName,
+      secret,
+      template,
+      now,
+    );
+    this.logActivity("webhook", `Created inbound webhook "${cleanName}" (${id})`);
+    return {
+      webhook: {
+        id,
+        name: cleanName,
+        prompt_template: template,
+        enabled: true,
+        last_triggered_at: null,
+        trigger_count: 0,
+        created_at: now,
+      },
+      secret,
+    };
+  }
+
+  deleteWebhook(id: string): boolean {
+    const existing = this.sql.exec<{ id: string }>("SELECT id FROM webhooks WHERE id = ?", id).toArray();
+    if (existing.length === 0) return false;
+    this.sql.exec("DELETE FROM webhooks WHERE id = ?", id);
+    this.logActivity("webhook", `Deleted inbound webhook ${id}`);
+    return true;
+  }
+
+  async verifyInboundWebhook(
+    id: string,
+    rawBody: string,
+    githubSig: string,
+    bearerSecret: string,
+  ): Promise<{ ok: boolean; name?: string; prompt_template?: string; error?: string }> {
+    const row = this.sql
+      .exec<{ id: string; name: string; secret: string; prompt_template: string; enabled: number }>(
+        "SELECT id, name, secret, prompt_template, enabled FROM webhooks WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    if (!row || row.enabled !== 1) return { ok: false, error: "Webhook not found" };
+
+    const hmacOk = githubSig ? await verifyGitHubHmacSha256(rawBody, row.secret, githubSig) : false;
+    const tokenOk = Boolean(bearerSecret) && constantTimeEqual(bearerSecret, row.secret);
+    if (!hmacOk && !tokenOk) return { ok: false, error: "Invalid webhook signature or secret" };
+
+    return { ok: true, name: row.name, prompt_template: row.prompt_template };
+  }
+
+  async processInboundWebhook(id: string, eventName: string, rawBody: string): Promise<{ ok: boolean; text: string }> {
+    const row = this.sql
+      .exec<{ id: string; name: string; prompt_template: string }>(
+        "SELECT id, name, prompt_template FROM webhooks WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    if (!row) return { ok: false, text: "Webhook not found" };
+
+    const now = Date.now();
+    this.sql.exec(
+      "UPDATE webhooks SET last_triggered_at = ?, trigger_count = trigger_count + 1 WHERE id = ?",
+      now,
+      id,
+    );
+
+    const summary = summarizeInboundWebhookPayload(eventName, rawBody);
+    const prompt = expandWebhookPrompt(row.prompt_template, eventName, summary);
+    const cfg = this.loadConfig();
+
+    let outputText = summary;
+    if (cfg.api_key && !this.turnBusy) {
+      try {
+        const res = await this.runPrompt(`[Inbound Webhook: ${row.name} · ${eventName}]\n${prompt}`, "webhook");
+        outputText = res.text || summary;
+      } catch (err) {
+        outputText = `${summary}\n\n(Agent run error: ${err instanceof Error ? err.message : String(err)})`;
+      }
+    }
+
+    this.logActivity("webhook", `Webhook "${row.name}" (${eventName})`, outputText.slice(0, 240));
+    this.broadcastWs({
+      type: "webhook_fired",
+      id: row.id,
+      name: row.name,
+      event: eventName,
+      text: outputText,
+      ts: now,
+    });
+    await this.dispatchNotification(`⚡ [Erebus Hook · ${row.name}]`, outputText, "webhook");
+    return { ok: true, text: outputText };
   }
 
   deleteMemory(id: number): boolean {
@@ -2403,7 +2989,7 @@ export class ErebusAgent extends DurableObject<Env> {
       const done = await session.runTurn(prompt, {
         maxSteps: cfg.max_steps,
         parallelTools: true,
-        transport: (req, onChunk) => fetchSseTransport(req, onChunk, { retries: 2 }),
+        transport: (req, onChunk) => this.runSseTransport(cfg, req, onChunk, { retries: 2 }),
         onAction: (act) => {
           if (act.action === "tool_calls") {
             const names = act.calls.map((c) => c.name).join(", ");
@@ -2443,8 +3029,8 @@ export class ErebusAgent extends DurableObject<Env> {
     const rt = await getWasmRuntime();
     const server = new ZpiMcpServer(rt, {
       name: "erebus",
-      version: "0.1.1",
-      instructions: "Erebus edge personal agent MCP interface (memories, schedules, and ask).",
+      version: "0.2.0",
+      instructions: "Erebus edge personal agent MCP interface (memories, inbox emails, schedules, and ask).",
       tools: INBOUND_MCP_TOOLS,
       corsOrigins: ["*"],
       executeTool: async (call) => {
@@ -2460,6 +3046,9 @@ export class ErebusAgent extends DurableObject<Env> {
         }
         if (call.name === "erebus_schedule_create") {
           return this.executeBuiltinTool({ name: "schedule_create", arguments: args });
+        }
+        if (call.name === "erebus_email_list") {
+          return this.executeBuiltinTool({ name: "email_list", arguments: args });
         }
         if (call.name === "erebus_ask") {
           const res = await this.runPrompt(String(args.prompt || ""), "mcp");
@@ -2579,7 +3168,8 @@ export class ErebusAgent extends DurableObject<Env> {
 
             this.setRunState("THINKING", cfg.model);
             countSubrequest(1);
-            await fetchSseTransport(
+            await this.runSseTransport(
+              cfg,
               action,
               (chunk) => {
                 const events = session.feedSse(chunk);

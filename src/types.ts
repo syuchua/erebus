@@ -22,8 +22,16 @@ export interface Env {
   EREBUS_R2?: R2Bucket;
   /** Optional Cloudflare Browser Run binding. */
   BROWSER?: BrowserRun;
+  /** Optional Cloudflare Workers AI binding (Whisper STT & BGE-M3 semantic embeddings). */
+  AI?: Ai;
   /** Page-level CDP WebSocket endpoint. Keep this as a Worker secret. */
   CDP_WS_URL?: string;
+  /** Optional default Cloudflare AI Gateway base URL & auth token. */
+  AI_GATEWAY_URL?: string;
+  AI_GATEWAY_TOKEN?: string;
+  /** Optional Email Routing allowlist (comma-separated emails or @domains) & forward address. */
+  EMAIL_ALLOWED_SENDERS?: string;
+  EMAIL_FORWARD_TO?: string;
 }
 
 export type SoulPresetId = "blackwall" | "minimal" | "watchdog" | "custom";
@@ -46,12 +54,28 @@ export interface AgentConfig {
   browser_eval_enabled?: boolean;
   browser_provider?: "cf-browser-run" | "custom-cdp";
   browser_cdp_ws_url?: string;
+  ai_gateway_url?: string;
+  ai_gateway_token?: string;
+  bark_url?: string;
+  feishu_webhook_url?: string;
+  notify_webhook_url?: string;
+  email_auto_triage?: boolean;
+  semantic_memory_enabled?: boolean;
 }
 
-export interface PublicAgentConfig extends Omit<AgentConfig, "api_key" | "browser_cdp_ws_url"> {
+export interface PublicAgentConfig
+  extends Omit<
+    AgentConfig,
+    "api_key" | "browser_cdp_ws_url" | "ai_gateway_token" | "bark_url" | "feishu_webhook_url" | "notify_webhook_url"
+  > {
   has_api_key: boolean;
   api_key_hint: string;
   has_browser_cdp_ws_url: boolean;
+  has_ai_gateway_token: boolean;
+  has_bark_url: boolean;
+  bark_url_hint: string;
+  has_feishu_webhook: boolean;
+  has_notify_webhook: boolean;
 }
 
 export type SoulPresetInfo = {
@@ -182,13 +206,47 @@ export type AgentStatus = {
   config: PublicAgentConfig;
   counts: {
     memories: number;
+    indexed_memories?: number;
+    emails?: number;
+    webhooks?: number;
     active_schedules: number;
     enabled_mcp_servers: number;
     custom_commands: number;
     soul_revisions: number;
   };
+  capabilities?: {
+    workers_ai: boolean;
+    browser_run: boolean;
+    r2: boolean;
+    email_worker: boolean;
+    ai_gateway: boolean;
+    channels: string[];
+  };
   next_alarm_at: number | null;
   stats: SessionStatsSummary | null;
+};
+
+export type EmailRow = {
+  id: number;
+  message_id: string;
+  sender: string;
+  recipient: string;
+  subject: string;
+  text_body: string;
+  attachments_json: string;
+  received_at: number;
+  status: string;
+  ai_summary: string;
+};
+
+export type PublicWebhook = {
+  id: string;
+  name: string;
+  prompt_template: string;
+  enabled: boolean;
+  last_triggered_at: number | null;
+  trigger_count: number;
+  created_at: number;
 };
 
 export type OAuthClientPublic = {

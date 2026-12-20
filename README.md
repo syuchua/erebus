@@ -13,15 +13,24 @@
 
 Erebus lives inside isolated per-shard **Cloudflare Durable Objects** (`primary`, `work`, `research`, or any custom shard):
 - **Hibernating WASM Soul**: Boots `zpi-core.wasm` in `< 5 ms`, restores full conversation history + pure-Zig BM25 `ctx_N` indexes via `importState()`, runs multi-step tool turns, persists via `exportState()`, and hibernates at near-\$0 idle cost.
-- **Restrained Dark Cyber UI (~18.5 KiB gzip, zero frameworks)**:
-  - **`/` Chat View**: Centered conversation stream, floating composer, ultra-slim tmux status bar (`DO` shard, live state `IDLE → WAKING_DO → THINKING → TOOL_CALL`, Cloudflare Edge PoP & latency, `WS` link), single-line collapsible terminal tool logs, `/` slash-command autocomplete, and global `⌘K` command palette.
-  - **`/admin` Control Plane**: `Soul / Prompt` (3 built-in presets including `EREBUS // BLACKWALL`, revision history rollback, and custom SQLite `/command` templates), `Models & Keys`, `Alarms / Cron` (with manual `Run Now`), `Storage Inspector` (SQLite memories + edge activity), and `MCP Links`.
+- **Squeezing Cloudflare's Free Tier**:
+  - **Workers + Static Assets**: Zero-framework dark cyber PWA (~23.5 KiB gzip) + edge routing.
+  - **SQLite Durable Objects + Alarms + WebSocket Hibernation**: Persistent per-shard state, autonomous self-waking cron, and zero-idle-cost real-time push.
+  - **Workers AI (`AI` binding)**: Uses free Neurons strictly where Workers AI excels — `@cf/openai/whisper-large-v3-turbo` for Telegram voice notes & Web PWA microphone transcription (`/api/transcribe`), plus `@cf/baai/bge-m3` multilingual embeddings stored in DO SQLite for **hybrid BM25 + semantic cosine memory search**.
+  - **Cloudflare Email Routing (`email()` Worker)**: Gives Erebus an autonomous custom-domain inbox (`erebus@yourdomain`, with `+shard` routing like `erebus+work@yourdomain`), zero-dependency RFC 2822/MIME parser, auto-triage summaries, and `/inbox` + `email_list`/`email_read` tools.
+  - **Cloudflare Browser Run (`BROWSER`) + R2 (`EREBUS_R2`) + Zig `edge-shell.wasm` (7.9 KiB)**: Headless Chromium CDP automation with durable eviction-safe cleanup, plus a restricted Zig WASM edge shell mounted onto `/workspace` (DO SQLite) and `/r2` (R2).
+  - **Cloudflare AI Gateway**: Optional free proxy URL & `cf-aig-authorization` header for LLM caching, analytics, and rate limits across OpenAI, Anthropic, and Gemini.
+- **Restrained Dark Cyber UI (~23.5 KiB gzip, zero frameworks)**:
+  - **`/` Chat View**: Centered conversation stream, floating composer with Workers AI Whisper mic input, ultra-slim tmux status bar (`DO` shard, live state `IDLE → WAKING_DO → THINKING → TOOL_CALL`, Cloudflare Edge PoP & latency, `WS` link), single-line collapsible terminal tool logs, `/` slash-command autocomplete, and global `⌘K` command palette.
+  - **`/admin` Control Plane**: `Soul / Prompt` (3 built-in presets including `EREBUS // BLACKWALL`, revision history rollback, and custom SQLite `/command` templates), `Models & Keys` (with live CF Edge Stack lights + AI Gateway + Browser/Shell controls), `Alarms / Cron` (with manual `Run Now`), `Storage & Inbox` (hybrid semantic SQLite memories + BGE-M3 re-index + Edge Email Inbox + activity log), and `MCP & Bridges` (Outbound MCP, Inbound OAuth 2.1, Outbound Push Channels for Bark/Feishu/Generic Webhook, and Inbound `/hooks/:id` GitHub/custom webhooks).
   - **Blackwall Gate**: Unauthenticated visitors see a pure monochrome terminal screen (`[BLACKWALL] ACCESS DENIED. NO ACTIVE DAEMON.`) with `HttpOnly` session cookie unlock (and optional Cloudflare Access support via `CF_ACCESS_TRUST_HEADER=true`).
-- **Unified Slash Command Engine**: Shared across Web PWA and Telegram (`/status`, `/cost`, `/soul`, `/model`, `/thinking`, `/remember`, `/memory`, `/forget`, `/search`, `/alarm`, `/alarms`, `/run`, `/mcp`, `/rewind`, `/compact`, `/reset`, `/agent`, `/admin`, plus custom SQLite commands).
-- **WebSocket Hibernation API**: Zero-idle-cost real-time push from the Durable Object to open browser tabs for live state transitions and autonomous `alarm()` notifications.
+- **Unified Slash Command Engine**: Shared across Web PWA and Telegram (`/status`, `/cost`, `/soul`, `/model`, `/thinking`, `/remember`, `/memory`, `/forget`, `/search`, `/inbox`, `/notify`, `/alarm`, `/alarms`, `/run`, `/mcp`, `/rewind`, `/compact`, `/reset`, `/agent`, `/admin`, plus custom SQLite commands).
+- **Multi-Channel Push & Event Webhooks**:
+  - **Outbound Push**: Fan out alarm, email-triage, and webhook alerts to **Telegram**, **Bark (iOS)**, **Feishu / Lark Bot**, and **Generic Webhooks** (Discord/Slack/ntfy) — plus a built-in `notify_send` agent tool.
+  - **Inbound Event Webhooks (`POST /hooks/:id`)**: Supports GitHub `X-Hub-Signature-256` HMAC verification (stars, issues, PRs, releases, pushes) and Bearer/header secrets for custom triggers.
 - **Bidirectional MCP**:
   - **Outbound (`ZpiMcpClient`)**: Dynamically mount remote Streamable HTTP MCP servers — including your own laptop via `zpi mcp serve --http --trust-proxy` over Tailscale Funnel or Cloudflare Tunnel.
-  - **Inbound (`ZpiMcpServer`)**: Exposes `/mcp` (Bearer-protected) so Claude, ChatGPT, or local `zpi` can query Erebus's memory, schedules, or delegate tasks.
+  - **Inbound (`ZpiMcpServer`)**: Exposes `/mcp` (OAuth 2.1 PKCE + Dynamic Client Registration & Bearer) so Gemini Web, Claude Web, ChatGPT, or local `zpi` can query Erebus's memory, inbox, schedules, or delegate tasks.
 
 ---
 
@@ -88,6 +97,10 @@ Go to **Repository → Settings → Secrets and variables → Actions**:
 | **Secret** | `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot token for `/telegram/webhook` chat & alarm pushes. |
 | **Secret** | `TELEGRAM_WEBHOOK_SECRET` | Optional | Secret header verified on `X-Telegram-Bot-Api-Secret-Token`. |
 | **Secret** | `TELEGRAM_ALLOWED_CHAT_ID` | Optional | Restrict Telegram Bot replies and alarm alerts to a single numeric chat ID. |
+| **Secret** | `AI_GATEWAY_URL` | Optional | Default Cloudflare AI Gateway base URL (`https://gateway.ai.cloudflare.com/v1/{account}/{gateway}`). Can also be set in `/admin`. |
+| **Secret** | `AI_GATEWAY_TOKEN` | Optional | Optional `cf-aig-authorization` token for Authenticated AI Gateway. |
+| **Secret** | `EMAIL_ALLOWED_SENDERS` | Optional | Comma-separated allowlist for Email Routing Worker (e.g. `me@gmail.com,@yourdomain.com`). Empty allows all senders routed by your CF rule. |
+| **Secret** | `EMAIL_FORWARD_TO` | Optional | Optional verified destination email address to also receive a forwarded copy of inbound emails. |
 | **Secret** | `CF_ACCESS_TRUST_HEADER` | Optional | Set to `true` only if protecting `/` and `/admin` behind Cloudflare Access Zero Trust. |
 
 Once `CLOUDFLARE_API_TOKEN` (and optionally `EREBUS_TOKEN` / `EREBUS_DOMAIN`) are configured:
@@ -137,7 +150,18 @@ curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
   -d '{"url":"https://<your-erebus-domain>/telegram/webhook","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
 ```
 
-Telegram shares the exact same Durable Object session, SQLite memory vault, alarms, and unified `/slash` commands as the Web UI.
+Telegram shares the exact same Durable Object session, SQLite memory vault, alarms, and unified `/slash` commands as the Web UI — and voice notes (`voice` / `audio`) are automatically transcribed at the edge via **Cloudflare Workers AI (`@cf/openai/whisper-large-v3-turbo`)**.
+
+---
+
+## 6. Optional Autonomous Email Inbox (Cloudflare Email Routing)
+
+Erebus exports a native Cloudflare `email()` handler with zero external MIME dependencies:
+
+1. Enable **Email Routing** on your Cloudflare zone (**Dashboard → Email → Email Routing**).
+2. Create a Routing Rule sending `erebus@yourdomain.com` (or catch-all / `erebus+work@yourdomain.com` to target the `work` DO shard) to the **`erebus`** Worker.
+3. Incoming emails are parsed, stored in DO SQLite, automatically summarized/triaged by Erebus (extracting verification codes, deadlines, or long-term memories), and pushed to your configured **Telegram / Bark / Feishu / Webhook** channels.
+4. Query received emails anytime via `/inbox`, `/admin → Storage & Inbox`, or natural chat ("check my latest email for the login code").
 
 ## License
 

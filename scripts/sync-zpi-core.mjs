@@ -4,7 +4,7 @@
  *
  * Resolution order:
  *   1. Local sibling checkout `../zpi` (fastest for local development)
- *   2. GitHub Releases `syuchua/zpi` (`ZPI_CORE_VERSION`, default `v0.5.9`)
+ *   2. GitHub Releases `syuchua/zpi` (`ZPI_CORE_VERSION`, default `v0.6.0`)
  *      with SHA-256 verification against `zpi-core.wasm.sha256`.
  */
 import crypto from "node:crypto";
@@ -19,7 +19,7 @@ const wasmDest = path.join(vendorDir, "zpi-core.wasm");
 const mjsDest = path.join(vendorDir, "zpi-core.mjs");
 const dtsDest = path.join(vendorDir, "zpi-core.d.mts");
 
-const version = process.env.ZPI_CORE_VERSION || "v0.5.9";
+const version = process.env.ZPI_CORE_VERSION || "v0.6.0";
 const localZpi = path.resolve(root, "..", "zpi");
 const localWasm = path.join(localZpi, "zig-out", "bin", "zpi-core.wasm");
 const localMjs = path.join(localZpi, "packages", "zpi-core", "index.mjs");

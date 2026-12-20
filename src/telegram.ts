@@ -52,3 +52,30 @@ export async function sendTelegramChatAction(
     body: JSON.stringify({ chat_id: chatId, action }),
   }).catch(() => {});
 }
+
+export async function downloadTelegramFile(
+  botToken: string,
+  fileId: string,
+  maxBytes = 10 * 1024 * 1024,
+): Promise<{ bytes: Uint8Array; filePath: string }> {
+  const metaResp = await fetch(`https://api.telegram.org/bot${botToken}/getFile`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId }),
+  });
+  if (!metaResp.ok) throw new Error(`Telegram getFile HTTP ${metaResp.status}`);
+  const meta = (await metaResp.json()) as { ok?: boolean; result?: { file_path?: string; file_size?: number } };
+  const filePath = meta?.result?.file_path;
+  if (!meta?.ok || !filePath) throw new Error("Telegram getFile returned no file_path");
+  if (meta.result?.file_size && meta.result.file_size > maxBytes) {
+    throw new Error(`Telegram audio file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+  }
+
+  const fileResp = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
+  if (!fileResp.ok) throw new Error(`Telegram file download HTTP ${fileResp.status}`);
+  const buf = await fileResp.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    throw new Error(`Telegram audio file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+  }
+  return { bytes: new Uint8Array(buf), filePath };
+}

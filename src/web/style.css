@@ -806,6 +806,34 @@ kbd {
   color: var(--text);
 }
 
+.cap-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cap-pill {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 3px 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  color: var(--dim);
+  background: var(--surface);
+}
+
+.cap-pill.on {
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.btn-mic.recording {
+  border-color: var(--accent);
+  color: #fff;
+  background: var(--accent);
+}
+
 /* Forms & Inputs */
 .field {
   display: flex;

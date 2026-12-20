@@ -33,6 +33,7 @@ export default defineConfig({
         "/auth/*",
         "/api/*",
         "/mcp",
+        "/hooks/*",
         "/telegram/*",
         "/health",
       ],
@@ -48,6 +49,7 @@ export default defineConfig({
         exportName: "ErebusAgent",
       }),
       ASSETS: bindings.assets(),
+      AI: bindings.ai(remoteDevBindings ? { dev: { remote: true } } : undefined),
       BROWSER: bindings.browser(remoteDevBindings ? { dev: { remote: true } } : undefined),
       ...(r2BucketName ? {
         EREBUS_R2: bindings.r2({

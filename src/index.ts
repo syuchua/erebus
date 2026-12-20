@@ -6,7 +6,9 @@ import {
   renderOAuthErrorPage,
 } from "./oauth.ts";
 import { sanitizeAgentSlug } from "./slash-defs.ts";
-import { sendTelegramChatAction, sendTelegramMessage } from "./telegram.ts";
+import { downloadTelegramFile, sendTelegramChatAction, sendTelegramMessage } from "./telegram.ts";
+import { matchesEmailAllowlist, parseRawEmail, resolveEmailShard } from "./email-parser.ts";
+import { MAX_WHISPER_AUDIO_BYTES, transcribeAudioWithWhisper } from "./workers-ai.ts";
 import type { AgentConfig, Env } from "./types.ts";
 
 export { ErebusAgent };
@@ -133,6 +135,9 @@ async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionC
       message_id?: number;
       chat?: { id?: number };
       text?: string;
+      caption?: string;
+      voice?: { file_id?: string; duration?: number; file_size?: number };
+      audio?: { file_id?: string; duration?: number; file_size?: number };
     };
   };
   try {
@@ -143,8 +148,9 @@ async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionC
 
   const msg = update?.message;
   const chatId = msg?.chat?.id;
-  const text = (msg?.text || "").trim();
-  if (!chatId || !text) return jsonResponse({ ok: true });
+  const rawText = (msg?.text || msg?.caption || "").trim();
+  const voiceFileId = msg?.voice?.file_id || msg?.audio?.file_id || "";
+  if (!chatId || (!rawText && !voiceFileId)) return jsonResponse({ ok: true });
 
   const allowedChat = env.TELEGRAM_ALLOWED_CHAT_ID?.trim();
   if (allowedChat && String(chatId) !== allowedChat) {
@@ -165,6 +171,35 @@ async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionC
           await stub.updateConfig({ telegram_chat_id: String(chatId) });
         }
 
+        let text = rawText;
+        if (!text && voiceFileId) {
+          if (!env.AI) {
+            await sendTelegramMessage(
+              botToken,
+              chatId,
+              "Voice transcription requires the Cloudflare Workers AI (`AI`) binding.",
+              { replyToMessageId: replyTo },
+            );
+            return;
+          }
+          await sendTelegramChatAction(botToken, chatId, "typing");
+          const { bytes } = await downloadTelegramFile(botToken, voiceFileId, MAX_WHISPER_AUDIO_BYTES);
+          const tr = await transcribeAudioWithWhisper(env.AI, bytes);
+          if (!tr.text) {
+            await sendTelegramMessage(botToken, chatId, "(Could not transcribe voice note — no speech detected)", {
+              replyToMessageId: replyTo,
+            });
+            return;
+          }
+          text = tr.text;
+          await sendTelegramMessage(
+            botToken,
+            chatId,
+            `🎙️ [${tr.language || "whisper"}] ${text}`,
+            { replyToMessageId: replyTo },
+          );
+        }
+
         // Unified DO slash command engine shared with Web PWA
         if (text.startsWith("/")) {
           const cmdRes = await stub.executeSlashCommand(text);
@@ -183,7 +218,7 @@ async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionC
         }
 
         await sendTelegramChatAction(botToken, chatId, "typing");
-        const res = await stub.runPrompt(text, "telegram");
+        const res = await stub.runPrompt(text, voiceFileId ? "telegram_voice" : "telegram");
         await sendTelegramMessage(botToken, chatId, res.text || "(empty reply)", { replyToMessageId: replyTo });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -241,6 +276,36 @@ export default {
 
     if (pathname === "/telegram/webhook" && request.method === "POST") {
       return handleTelegramWebhook(request, env, ctx);
+    }
+
+    // Inbound Event Webhooks (`/hooks/:id`) — supports GitHub HMAC-SHA256 & Bearer/Header secret
+    if (pathname.startsWith("/hooks/") && request.method === "POST") {
+      const hookId = decodeURIComponent(pathname.slice("/hooks/".length)).trim();
+      if (!hookId) return jsonResponse({ error: "Hook ID required" }, 400);
+      const rawBody = await request.text();
+      if (rawBody.length > 256 * 1024) {
+        return jsonResponse({ error: "Webhook payload too large (256 KiB max)" }, 413);
+      }
+      const githubSig = request.headers.get("x-hub-signature-256") || "";
+      const auth = request.headers.get("authorization") || "";
+      const bearerSecret = auth.startsWith("Bearer ")
+        ? auth.slice(7).trim()
+        : (request.headers.get("x-erebus-hook-secret") || "").trim();
+      const eventName =
+        request.headers.get("x-github-event") ||
+        request.headers.get("x-erebus-event") ||
+        url.searchParams.get("event") ||
+        "webhook";
+
+      const agentId = resolveAgentId(request, env);
+      const stub = getAgentStub(env, agentId);
+      await stub.setAgentIdentity(agentId);
+      const verified = await stub.verifyInboundWebhook(hookId, rawBody, githubSig, bearerSecret);
+      if (!verified.ok) {
+        return jsonResponse({ error: verified.error || "Unauthorized webhook" }, 401);
+      }
+      ctx.waitUntil(stub.processInboundWebhook(hookId, eventName, rawBody).catch(() => {}));
+      return jsonResponse({ ok: true, accepted: true, hook: verified.name, event: eventName }, 202);
     }
 
     // -----------------------------------------------------------------------
@@ -670,9 +735,77 @@ export default {
           }
           return jsonResponse(await stub.saveMemory(body.title.trim(), body.content.trim(), (body.tags || "").trim()));
         }
+        if (pathname === "/api/memories/reindex" && request.method === "POST") {
+          return jsonResponse(await stub.reindexMemoryEmbeddings());
+        }
         if (pathname.startsWith("/api/memories/") && request.method === "DELETE") {
           const id = Number(pathname.slice("/api/memories/".length));
           return jsonResponse({ ok: await stub.deleteMemory(id) });
+        }
+
+        // Workers AI Whisper Speech-to-Text (`POST /api/transcribe`)
+        if (pathname === "/api/transcribe" && request.method === "POST") {
+          if (!env.AI) {
+            return jsonResponse({ error: "Workers AI binding (AI) is not configured" }, 503);
+          }
+          const ct = (request.headers.get("content-type") || "").toLowerCase();
+          let bytes: Uint8Array;
+          if (ct.includes("multipart/form-data")) {
+            const form = await request.formData();
+            const file = form.get("audio") || form.get("file");
+            if (!file || typeof file === "string") {
+              return jsonResponse({ error: "audio file field is required" }, 400);
+            }
+            bytes = new Uint8Array(await file.arrayBuffer());
+          } else {
+            bytes = new Uint8Array(await request.arrayBuffer());
+          }
+          if (bytes.byteLength === 0) return jsonResponse({ error: "Empty audio body" }, 400);
+          const lang = url.searchParams.get("lang") || undefined;
+          const result = await transcribeAudioWithWhisper(env.AI, bytes, { language: lang });
+          return jsonResponse(result);
+        }
+
+        // Edge Email Inbox (Cloudflare Email Routing Worker)
+        if (pathname === "/api/emails" && request.method === "GET") {
+          const q = url.searchParams.get("q") || "";
+          const limit = Number(url.searchParams.get("limit")) || 30;
+          return jsonResponse({ emails: await stub.listEmails(limit, q) });
+        }
+        if (pathname.startsWith("/api/emails/") && request.method === "GET") {
+          const id = Number(pathname.slice("/api/emails/".length));
+          const row = await stub.getEmail(id);
+          if (!row) return jsonResponse({ error: "Email not found" }, 404);
+          return jsonResponse(row);
+        }
+        if (pathname.startsWith("/api/emails/") && request.method === "DELETE") {
+          const id = Number(pathname.slice("/api/emails/".length));
+          return jsonResponse({ ok: await stub.deleteEmail(id) });
+        }
+
+        // Outbound Notification Channels Test
+        if (pathname === "/api/notify/test" && request.method === "POST") {
+          const body = (await request.json().catch(() => ({}))) as { title?: string; body?: string };
+          const res = await stub.dispatchNotification(
+            body.title?.trim() || `Erebus Test (${agentId})`,
+            body.body?.trim() || `Edge push verification from ${edge.colo} at ${new Date().toISOString()}`,
+            "test",
+          );
+          return jsonResponse(res);
+        }
+
+        // Inbound Event Webhooks (`/hooks/:id`)
+        if (pathname === "/api/webhooks" && request.method === "GET") {
+          return jsonResponse({ webhooks: await stub.listWebhooks() });
+        }
+        if (pathname === "/api/webhooks" && request.method === "POST") {
+          const body = (await request.json()) as { name?: string; prompt_template?: string };
+          if (!body.name?.trim()) return jsonResponse({ error: "name is required" }, 400);
+          return jsonResponse(await stub.createWebhook({ name: body.name, prompt_template: body.prompt_template }), 201);
+        }
+        if (pathname.startsWith("/api/webhooks/") && request.method === "DELETE") {
+          const id = decodeURIComponent(pathname.slice("/api/webhooks/".length));
+          return jsonResponse({ ok: await stub.deleteWebhook(id) });
         }
 
         // Schedules (DO Alarms)
@@ -790,5 +923,43 @@ export default {
     }
 
     return new Response("Not found", { status: 404 });
+  },
+
+  /**
+   * Cloudflare Email Routing Worker entrypoint (100% Free Tier).
+   * Route any custom-domain address (e.g. erebus@yourdomain.com or erebus+work@yourdomain.com)
+   * directly into Erebus's DO SQLite inbox for autonomous triage & push alerts.
+   */
+  async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (!matchesEmailAllowlist(message.from, env.EMAIL_ALLOWED_SENDERS)) {
+      message.setReject("Sender not authorized by Erebus Email Routing policy");
+      return;
+    }
+
+    // Buffer message.raw once (it is a single-use ReadableStream).
+    const rawBuf = await new Response(message.raw).arrayBuffer();
+    const parsed = parseRawEmail(rawBuf, {
+      from: message.from,
+      to: message.to,
+      subject: message.headers.get("subject") || undefined,
+      messageId: message.headers.get("message-id") || undefined,
+    });
+
+    if (env.EMAIL_FORWARD_TO?.trim()) {
+      try {
+        await message.forward(env.EMAIL_FORWARD_TO.trim());
+      } catch {}
+    }
+
+    const defaultShard = sanitizeAgentSlug(env.EREBUS_AGENT_ID, "primary");
+    const agentId = resolveEmailShard(message.to, defaultShard);
+    const stub = getAgentStub(env, agentId);
+
+    ctx.waitUntil(
+      (async () => {
+        await stub.setAgentIdentity(agentId);
+        await stub.ingestEmail(parsed);
+      })().catch(() => {}),
+    );
   },
 };

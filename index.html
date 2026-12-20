@@ -79,6 +79,7 @@
               <span class="hide-sm"><code>/</code> commands · <code>⌘K</code> palette</span>
             </div>
             <div class="composer-actions">
+              <button type="button" class="btn-subtle btn-mic" id="micBtn" hidden title="Record voice (Workers AI Whisper)">Mic</button>
               <button type="button" class="btn-subtle danger" id="stopBtn" hidden>Stop ■</button>
               <button type="submit" class="btn-send" id="sendBtn">Send ↵</button>
             </div>
@@ -99,8 +100,8 @@
         <button type="button" class="admin-tab active" data-admin-tab="soul">Soul / Prompt</button>
         <button type="button" class="admin-tab" data-admin-tab="models">Models &amp; Keys</button>
         <button type="button" class="admin-tab" data-admin-tab="alarms">Alarms / Cron</button>
-        <button type="button" class="admin-tab" data-admin-tab="storage">Storage Inspector</button>
-        <button type="button" class="admin-tab" data-admin-tab="mcp">MCP Links</button>
+        <button type="button" class="admin-tab" data-admin-tab="storage">Storage &amp; Inbox</button>
+        <button type="button" class="admin-tab" data-admin-tab="mcp">MCP &amp; Bridges</button>
         <div class="admin-nav-foot">
           <a href="/?blackwall=1" class="admin-foot-link" title="Preview Blackwall unauthenticated gate">Preview Blackwall Gate ↗</a>
           <button type="button" class="admin-foot-link" id="authActionBtn">Access Key</button>
@@ -176,6 +177,8 @@
             <div class="vital-box"><span class="vk">CACHE HIT</span><strong id="vCache">0%</strong></div>
           </div>
 
+          <div class="cap-strip" id="cfCapsStrip"></div>
+
           <form class="card-form" id="cfgForm">
             <div class="row-2">
               <label class="field">
@@ -242,6 +245,32 @@
               <label class="field">
                 <span>Max Steps / Turn</span>
                 <input id="cfgMaxSteps" type="number" min="8" max="200" value="64" title="Each tool round uses 2 steps (LLM + tools); 64 ≈ 30 tool rounds" />
+              </label>
+            </div>
+            <div class="row-2">
+              <label class="field">
+                <span>Cloudflare AI Gateway URL (optional)</span>
+                <input id="cfgAiGatewayUrl" type="url" placeholder="https://gateway.ai.cloudflare.com/v1/{account}/{gateway}" />
+              </label>
+              <label class="field">
+                <span>AI Gateway Token <small id="cfgAiGwTokenHint" class="mono-dim"></small></span>
+                <input id="cfgAiGatewayToken" type="password" placeholder="Optional cf-aig-authorization token" autocomplete="off" />
+              </label>
+            </div>
+            <div class="row-2">
+              <label class="field">
+                <span>Semantic Memory (Workers AI BGE-M3)</span>
+                <select id="cfgSemanticMem">
+                  <option value="true">Enabled (Hybrid BM25 + Cosine)</option>
+                  <option value="false">Keyword Only</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Email Routing Auto-Triage</span>
+                <select id="cfgEmailAutoTriage">
+                  <option value="true">Enabled (Summarize + Push)</option>
+                  <option value="false">Store Only</option>
+                </select>
               </label>
             </div>
             <div class="form-row-end">
@@ -320,8 +349,9 @@
               <div class="subcard-head">
                 <h2>SQLite Memories</h2>
                 <div class="inline-search">
-                  <input id="memSearch" type="search" placeholder="Filter memories…" />
+                  <input id="memSearch" type="search" placeholder="Semantic / keyword filter…" />
                   <button type="button" class="btn-subtle" id="memSearchBtn">Filter</button>
+                  <button type="button" class="btn-subtle" id="reindexMemBtn" title="Compute BGE-M3 embeddings via Workers AI">Re-index AI</button>
                 </div>
               </div>
               <form class="compact-form" id="memForm">
@@ -344,6 +374,19 @@
               </div>
               <div class="item-list compact" id="activityList"></div>
             </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Edge Email Inbox (Cloudflare Email Routing)</h2>
+              <div class="inline-search">
+                <input id="emailSearch" type="search" placeholder="Search inbox…" />
+                <button type="button" class="btn-subtle" id="emailSearchBtn">Filter</button>
+                <button type="button" class="btn-subtle" id="refreshEmailsBtn">Refresh</button>
+              </div>
+            </div>
+            <p class="pane-sub">Route any domain address (e.g. <code>erebus@yourdomain</code> or <code>erebus+work@yourdomain</code>) to this Worker in Cloudflare Email Routing.</p>
+            <div class="item-list" id="emailList"></div>
           </div>
         </div>
 
@@ -417,6 +460,50 @@
               </div>
             </form>
             <div class="item-list" id="oauthClientList"></div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Outbound Push Channels (Alarms · Inbox · Webhooks)</h2>
+              <button type="button" class="btn-subtle" id="testNotifyBtn">Send Test Push</button>
+            </div>
+            <p class="pane-sub">URLs are stored privately inside DO SQLite and never returned in plaintext. Leave blank to keep saved value; check Clear to remove.</p>
+            <form class="compact-form" id="notifyForm">
+              <label class="field">
+                <span>Bark Push URL (iOS) <small id="cfgBarkHint" class="mono-dim"></small></span>
+                <input id="cfgBarkUrl" type="password" placeholder="https://api.day.app/<device_key>" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Feishu / Lark Bot Webhook <small id="cfgFeishuHint" class="mono-dim"></small></span>
+                <input id="cfgFeishuUrl" type="password" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Generic Outbound Webhook (Discord / Slack / ntfy) <small id="cfgNotifyWebhookHint" class="mono-dim"></small></span>
+                <input id="cfgNotifyWebhookUrl" type="password" placeholder="https://hooks.example.com/…" autocomplete="off" />
+              </label>
+              <div class="form-row-end">
+                <label class="muted-note"><input id="cfgClearNotify" type="checkbox" /> Clear all saved push URLs</label>
+                <button type="submit" class="btn-subtle primary">Save Push Channels</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>Inbound Event Webhooks (<code>/hooks/:id</code>)</h2>
+              <span class="mono-dim">GitHub HMAC-SHA256 &amp; Bearer</span>
+            </div>
+            <form class="compact-form" id="webhookForm">
+              <div class="row-2">
+                <input id="whName" type="text" placeholder="Hook name (e.g. GitHub zpi)" required />
+                <input id="whTemplate" type="text" placeholder="Prompt template (supports {{event}} and {{payload}})" />
+              </div>
+              <div class="form-row-end">
+                <span class="muted-note" id="webhookCreatedHint"></span>
+                <button type="submit" class="btn-subtle primary">+ Create Inbound Hook</button>
+              </div>
+            </form>
+            <div class="item-list" id="webhookList"></div>
           </div>
         </div>
       </section>
