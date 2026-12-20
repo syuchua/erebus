@@ -163,6 +163,10 @@ Erebus exports a native Cloudflare `email()` handler with zero external MIME dep
 3. Incoming emails are parsed, stored in DO SQLite, automatically summarized/triaged by Erebus (extracting verification codes, deadlines, or long-term memories), and pushed to your configured **Telegram / Bark / Feishu / Webhook** channels.
 4. Query received emails anytime via `/inbox`, `/admin → Storage & Inbox`, or natural chat ("check my latest email for the login code").
 
+## Community
+
+- [LINUX DO](https://linux.do) — shared & discussed with the LINUX DO community
+
 ## License
 
 MIT
