@@ -1,6 +1,6 @@
 {
   "name": "erebus-agent",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Zero-VPS autonomous Personal Agent running on Cloudflare Durable Objects + zpi-core.wasm (143 KiB gzip, 0 host imports) with SQLite memory, self-scheduling alarms, Telegram Bot, Web PWA, and bidirectional MCP.",
