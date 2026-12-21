@@ -42,6 +42,7 @@
       </span>
       <nav class="sb-nav" aria-label="Primary">
         <a href="/" class="nav-link active" id="navChat" data-route="/">Chat</a>
+        <a href="/remote" class="nav-link" id="navRemote" data-route="/remote">Remote</a>
         <a href="/admin" class="nav-link" id="navAdmin" data-route="/admin">Admin</a>
       </nav>
       <button type="button" class="kbd-btn" id="paletteBtn" title="Command Palette (⌘K)">⌘K</button>
@@ -325,7 +326,14 @@
                 <input id="alarmInterval" type="number" min="0" value="0" />
               </label>
             </div>
+            <label class="field">
+              <span>Pre-LLM QuickJS Hook (optional · runs in WASM sandbox before waking LLM · 0 tokens on skip/notify)</span>
+              <div class="hook-tpl-bar" id="hookTplBar"></div>
+              <textarea id="alarmHookCode" rows="6" class="mono-area" placeholder="// Optional JS hook. Available: await ctx.fetch(url), await ctx.fetchJson(url), await ctx.sha256(str), ctx.state.get/set(k,v), ctx.log(...)&#10;// Return: { action: 'skip', note } | { action: 'notify', title, body } | { action: 'llm', prompt }"></textarea>
+            </label>
+            <pre class="code-snippet" id="alarmHookPreview" hidden></pre>
             <div class="form-row-end">
+              <button type="button" class="btn-subtle" id="alarmDryRunBtn">▶ Dry Run Hook (0 Token)</button>
               <button type="submit" class="btn-primary">+ Arm Alarm</button>
             </div>
           </form>
@@ -509,8 +517,82 @@
             </form>
             <div class="item-list" id="webhookList"></div>
           </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <h2>WebRTC Remote Relay (Cloudflare Free TURN · 1,000 GB/mo)</h2>
+              <span class="mono-dim" id="cfgTurnHint">(STUN P2P only)</span>
+            </div>
+            <p class="pane-sub">Optional: add a Cloudflare Realtime TURN Key ID &amp; API Token to guarantee NAT traversal on strict networks for <code>/remote</code> screen share.</p>
+            <form class="compact-form" id="turnForm">
+              <div class="row-2">
+                <input id="cfgTurnKeyId" type="text" placeholder="CF_TURN_KEY_ID" autocomplete="off" />
+                <input id="cfgTurnApiToken" type="password" placeholder="CF_TURN_API_TOKEN (leave blank to keep)" autocomplete="off" />
+              </div>
+              <div class="form-row-end">
+                <label class="muted-note"><input id="cfgClearTurn" type="checkbox" /> Clear saved TURN credentials</label>
+                <button type="submit" class="btn-subtle primary">Save TURN Config</button>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
+    </div>
+  </main>
+
+  <!-- VIEW 3: Authenticated WebRTC Remote Screen Share `/remote` -->
+  <main class="view-remote" id="viewRemote" hidden>
+    <div class="remote-shell">
+      <div class="pane-head">
+        <div>
+          <h1>Remote Screen &amp; WebRTC Relay</h1>
+          <p class="pane-sub">Blackwall-authenticated P2P screen share via Durable Object signaling + Cloudflare Free TURN (1,000 GB/mo NAT fallback).</p>
+        </div>
+        <span class="mono-tag" id="rtcIceModeBadge">ICE: READY</span>
+      </div>
+
+      <div class="subcard remote-controls">
+        <div class="remote-bar">
+          <label class="field" style="min-width:160px;flex:0 0 190px;">
+            <span>Room Slug</span>
+            <input id="rtcRoomInput" type="text" value="desktop" placeholder="desktop / macmini" />
+          </label>
+          <div class="remote-btns">
+            <button type="button" class="btn-primary" id="rtcHostBtn">🖥 Share Screen (Host)</button>
+            <button type="button" class="btn-subtle primary" id="rtcViewBtn">👁 Watch Room (Viewer)</button>
+            <button type="button" class="btn-subtle danger" id="rtcLeaveBtn" hidden>✕ Disconnect</button>
+            <button type="button" class="btn-subtle" id="rtcRefreshRoomsBtn">↻ Rooms</button>
+          </div>
+        </div>
+        <div class="cap-strip" id="rtcRoomsStrip"></div>
+      </div>
+
+      <div class="remote-stage">
+        <video id="rtcVideo" autoplay playsinline controls muted></video>
+        <div class="remote-placeholder" id="rtcPlaceholder">
+          <div class="mono-label">NO ACTIVE STREAM</div>
+          <p>Open <code>/remote</code> on your home computer and click <strong>Share Screen (Host)</strong>, then open <code>/remote</code> on your phone or laptop and click <strong>Watch Room (Viewer)</strong>.</p>
+        </div>
+      </div>
+
+      <div class="vitals-strip" id="rtcStatsStrip">
+        <div class="vital-box"><span class="vk">LINK PATH</span><strong id="rtcStatPath">—</strong></div>
+        <div class="vital-box"><span class="vk">RTT LATENCY</span><strong id="rtcStatRtt">—</strong></div>
+        <div class="vital-box"><span class="vk">BITRATE / FPS</span><strong id="rtcStatRate">—</strong></div>
+        <div class="vital-box"><span class="vk">PEERS IN ROOM</span><strong id="rtcStatPeers">0</strong></div>
+      </div>
+
+      <div class="subcard">
+        <div class="subcard-head">
+          <h2>P2P Encrypted Clipboard &amp; Quick Sync (WebRTC DataChannel)</h2>
+          <span class="mono-dim" id="rtcDcStatus">DataChannel: idle</span>
+        </div>
+        <div class="row-3">
+          <input id="rtcClipInput" class="span-2" type="text" placeholder="Send text/URL/command directly over encrypted WebRTC DataChannel…" />
+          <button type="button" class="btn-subtle primary" id="rtcClipSendBtn">Send via P2P ↵</button>
+        </div>
+        <div class="item-list compact" id="rtcClipLog"></div>
+      </div>
     </div>
   </main>
 

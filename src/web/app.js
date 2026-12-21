@@ -289,11 +289,11 @@ function connectWebSocket() {
 // ---------------------------------------------------------------------------
 
 function navigate(route, adminTab) {
-  const target = route.startsWith("/admin") ? "/admin" : "/";
+  const target = route.startsWith("/admin") ? "/admin" : route.startsWith("/remote") ? "/remote" : "/";
   activeRoute = target;
   if (adminTab) activeAdminTab = adminTab;
 
-  const nextUrl = target === "/admin" ? `/admin#${activeAdminTab}` : "/";
+  const nextUrl = target === "/admin" ? `/admin#${activeAdminTab}` : target;
   if (location.pathname + location.hash !== nextUrl) {
     history.pushState({ route: target, tab: activeAdminTab }, "", nextUrl);
   }
@@ -302,13 +302,18 @@ function navigate(route, adminTab) {
 
 function applyRouteView() {
   const isAdmin = activeRoute === "/admin";
-  $("viewChat").hidden = isAdmin;
+  const isRemote = activeRoute === "/remote";
+  $("viewChat").hidden = isAdmin || isRemote;
   $("viewAdmin").hidden = !isAdmin;
-  $("navChat").classList.toggle("active", !isAdmin);
+  if ($("viewRemote")) $("viewRemote").hidden = !isRemote;
+  $("navChat").classList.toggle("active", !isAdmin && !isRemote);
+  if ($("navRemote")) $("navRemote").classList.toggle("active", isRemote);
   $("navAdmin").classList.toggle("active", isAdmin);
 
   if (isAdmin) {
     selectAdminTab(activeAdminTab);
+  } else if (isRemote) {
+    void refreshRtcRooms();
   } else {
     $("promptInput").focus();
   }
@@ -331,6 +336,7 @@ function selectAdminTab(tab) {
     void refreshStatus();
   } else if (activeAdminTab === "alarms") {
     void refreshAlarms();
+    void loadHookTemplates();
   } else if (activeAdminTab === "storage") {
     void refreshMemories();
     void refreshActivity();
@@ -401,6 +407,8 @@ async function refreshStatus() {
         ["Browser Run", Boolean(st.capabilities.browser_run)],
         ["R2 VFS", Boolean(st.capabilities.r2)],
         ["Email Worker", Boolean(st.capabilities.email_worker)],
+        ["QuickJS Hooks", Boolean(st.capabilities.quickjs_hooks)],
+        ["WebRTC TURN", Boolean(st.capabilities.webrtc_turn)],
         ["AI Gateway", Boolean(st.capabilities.ai_gateway)],
       ];
       for (const [label, on] of items) {
@@ -448,6 +456,10 @@ async function refreshStatus() {
     if ($("cfgBarkHint")) $("cfgBarkHint").textContent = st.config.has_bark_url ? `(saved: ${st.config.bark_url_hint})` : "(not set)";
     if ($("cfgFeishuHint")) $("cfgFeishuHint").textContent = st.config.has_feishu_webhook ? "(saved)" : "(not set)";
     if ($("cfgNotifyWebhookHint")) $("cfgNotifyWebhookHint").textContent = st.config.has_notify_webhook ? "(saved)" : "(not set)";
+    if ($("cfgTurnHint")) $("cfgTurnHint").textContent = st.config.has_cf_turn ? "(Cloudflare TURN active · 1,000 GB/mo)" : "(STUN P2P only)";
+    if ($("cfgTurnKeyId") && document.activeElement?.closest("#turnForm") == null) {
+      $("cfgTurnKeyId").value = st.config.cf_turn_key_id || "";
+    }
 
     $("alarmNextMeta").textContent = st.next_alarm_at ? `Next: ${fmtTime(st.next_alarm_at)}` : "Next: none";
 
@@ -720,6 +732,31 @@ async function refreshWebhooks() {
   }
 }
 
+let hookTemplatesLoaded = false;
+async function loadHookTemplates() {
+  const bar = $("hookTplBar");
+  if (!bar || hookTemplatesLoaded) return;
+  try {
+    const data = await apiJson("/api/schedules/hook-templates");
+    bar.textContent = "";
+    for (const tpl of data.templates || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-subtle";
+      btn.textContent = `⚡ ${tpl.label}`;
+      btn.title = tpl.description;
+      btn.addEventListener("click", () => {
+        if ($("alarmHookCode")) $("alarmHookCode").value = tpl.code;
+        if ($("alarmName") && !$("alarmName").value.trim()) $("alarmName").value = tpl.label;
+        if ($("alarmPrompt") && !$("alarmPrompt").value.trim()) $("alarmPrompt").value = tpl.description;
+        toast(`Loaded template: ${tpl.label}`);
+      });
+      bar.appendChild(btn);
+    }
+    hookTemplatesLoaded = true;
+  } catch {}
+}
+
 async function refreshAlarms() {
   const data = await apiJson("/api/schedules");
   const box = $("alarmList");
@@ -738,7 +775,7 @@ async function refreshAlarms() {
     head.className = "item-head";
     const title = document.createElement("span");
     title.className = "item-title";
-    title.textContent = `#${s.id} [${s.enabled ? "ARMED" : "DONE"}] ${s.name}`;
+    title.textContent = `#${s.id} [${s.enabled ? "ARMED" : "DONE"}] ${s.name}${s.hook_code ? " · ⚡ JS Hook" : ""}`;
 
     const actions = document.createElement("div");
     actions.className = "item-actions";
@@ -751,7 +788,7 @@ async function refreshAlarms() {
       runBtn.textContent = "Running…";
       try {
         const res = await apiJson(`/api/schedules/${s.id}/run`, { method: "POST" });
-        toast(res.ok ? `Triggered "${s.name}"` : `Failed: ${res.error}`);
+        toast(res.ok ? `Triggered "${s.name}"${res.hook_action ? ` (${res.hook_action})` : ""}` : `Failed: ${res.error}`);
         await Promise.all([refreshAlarms(), refreshActivity(), refreshStatus()]);
       } catch (err) {
         toast(err.message);
@@ -759,6 +796,23 @@ async function refreshAlarms() {
         runBtn.disabled = false;
         runBtn.textContent = "Run Now";
       }
+    });
+    const hookBtn = document.createElement("button");
+    hookBtn.type = "button";
+    hookBtn.className = "btn-subtle";
+    hookBtn.textContent = s.hook_code ? "Edit Hook" : "+ Hook";
+    hookBtn.addEventListener("click", async () => {
+      const nextCode = window.prompt(
+        `QuickJS Pre-LLM Hook for #${s.id} "${s.name}" (leave empty to clear):`,
+        s.hook_code || "",
+      );
+      if (nextCode === null) return;
+      await apiJson(`/api/schedules/${s.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ hook_code: nextCode }),
+      });
+      toast(nextCode.trim() ? `Saved QuickJS hook for #${s.id}` : `Cleared hook on #${s.id}`);
+      await refreshAlarms();
     });
     const del = document.createElement("button");
     del.type = "button";
@@ -769,18 +823,353 @@ async function refreshAlarms() {
       toast(`Deleted alarm #${s.id}`);
       await Promise.all([refreshAlarms(), refreshStatus()]);
     });
-    actions.append(runBtn, del);
+    actions.append(runBtn, hookBtn, del);
     head.append(title, actions);
 
     const body = document.createElement("div");
     body.className = "item-body";
-    body.textContent = s.prompt + (s.last_result ? `\n\nLast output: ${s.last_result.slice(0, 280)}` : "");
+    body.textContent =
+      s.prompt +
+      (s.last_hook_status ? `\n\nLast hook: ${s.last_hook_status}` : "") +
+      (s.last_result ? `\nLast output: ${s.last_result.slice(0, 280)}` : "");
     const meta = document.createElement("div");
     meta.className = "item-meta";
     meta.textContent = `next: ${fmtTime(s.run_at)}${s.interval_sec ? ` · every ${s.interval_sec}s` : " · one-shot"}`;
     card.append(head, body, meta);
     box.appendChild(card);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated WebRTC Remote Screen Share & P2P Clipboard (`/remote`)
+// ---------------------------------------------------------------------------
+
+let rtcWs = null;
+let rtcRole = null;
+let rtcRoom = "desktop";
+let rtcSelfPeerId = "";
+let rtcLocalStream = null;
+let rtcIceConfig = { mode: "stun-only", iceServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }] };
+const rtcPeers = new Map(); // peerId -> { pc, dc, lastBytes, lastTs }
+let rtcStatsTimer = null;
+
+function appendRtcClipLog(fromLabel, text) {
+  const box = $("rtcClipLog");
+  if (!box) return;
+  const card = document.createElement("div");
+  card.className = "item-card";
+  const head = document.createElement("div");
+  head.className = "item-head";
+  const title = document.createElement("span");
+  title.className = "item-title";
+  title.textContent = `${fromLabel} · ${fmtTime(Date.now())}`;
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "btn-subtle";
+  copyBtn.textContent = "Copy";
+  copyBtn.addEventListener("click", async () => {
+    await navigator.clipboard?.writeText(text).catch(() => {});
+    toast("Copied to clipboard");
+  });
+  head.append(title, copyBtn);
+  const body = document.createElement("div");
+  body.className = "item-body";
+  body.textContent = text;
+  card.append(head, body);
+  box.prepend(card);
+}
+
+function updateRtcUiState(connected) {
+  if ($("rtcHostBtn")) $("rtcHostBtn").disabled = connected;
+  if ($("rtcViewBtn")) $("rtcViewBtn").disabled = connected;
+  if ($("rtcLeaveBtn")) $("rtcLeaveBtn").hidden = !connected;
+  if ($("rtcRoomInput")) $("rtcRoomInput").disabled = connected;
+  if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
+  if (!connected) {
+    if ($("rtcStatPath")) $("rtcStatPath").textContent = "—";
+    if ($("rtcStatRtt")) $("rtcStatRtt").textContent = "—";
+    if ($("rtcStatRate")) $("rtcStatRate").textContent = "—";
+    if ($("rtcDcStatus")) $("rtcDcStatus").textContent = "DataChannel: idle";
+    if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = false;
+    if ($("rtcVideo")) $("rtcVideo").srcObject = null;
+  }
+}
+
+async function refreshRtcRooms() {
+  const strip = $("rtcRoomsStrip");
+  if (!strip) return;
+  try {
+    const [roomsData, iceData] = await Promise.all([apiJson("/api/rtc/rooms"), apiJson("/api/rtc/ice")]);
+    rtcIceConfig = iceData;
+    if ($("rtcIceModeBadge")) {
+      $("rtcIceModeBadge").textContent =
+        iceData.mode === "cloudflare-turn" ? "ICE: CF TURN (1TB FREE)" : "ICE: STUN P2P";
+    }
+    strip.textContent = "";
+    const rooms = roomsData.rooms || [];
+    if (rooms.length === 0) {
+      const pill = document.createElement("span");
+      pill.className = "cap-pill";
+      pill.textContent = "No active rooms — enter a room slug and start Host or Viewer";
+      strip.appendChild(pill);
+      return;
+    }
+    for (const r of rooms) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "cap-pill on";
+      pill.style.cursor = "pointer";
+      pill.textContent = `● ${r.room} (${r.hosts} host · ${r.viewers} viewer)`;
+      pill.addEventListener("click", () => {
+        if ($("rtcRoomInput") && !rtcWs) $("rtcRoomInput").value = r.room;
+      });
+      strip.appendChild(pill);
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function sendRtcSignal(msg) {
+  if (rtcWs && rtcWs.readyState === WebSocket.OPEN) {
+    rtcWs.send(JSON.stringify(msg));
+  }
+}
+
+function wireRtcDataChannel(peerId, dc) {
+  const entry = rtcPeers.get(peerId);
+  if (entry) entry.dc = dc;
+  dc.onopen = () => {
+    if ($("rtcDcStatus")) $("rtcDcStatus").textContent = `DataChannel: open (${rtcPeers.size} peer)`;
+  };
+  dc.onclose = () => {
+    if ($("rtcDcStatus")) $("rtcDcStatus").textContent = "DataChannel: closed";
+  };
+  dc.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(String(ev.data || "{}"));
+      if (data.type === "clipboard" && typeof data.text === "string") {
+        appendRtcClipLog(data.from || peerId, data.text);
+        toast("Received P2P clipboard text");
+      }
+    } catch {}
+  };
+}
+
+function createRtcPeerConnection(peerId, isInitiator) {
+  if (rtcPeers.has(peerId)) return rtcPeers.get(peerId).pc;
+  const pc = new RTCPeerConnection({ iceServers: rtcIceConfig.iceServers || [] });
+  const entry = { pc, dc: null, lastBytes: 0, lastTs: 0 };
+  rtcPeers.set(peerId, entry);
+  if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
+
+  if (rtcRole === "host" && rtcLocalStream) {
+    for (const track of rtcLocalStream.getTracks()) {
+      pc.addTrack(track, rtcLocalStream);
+    }
+  }
+
+  if (isInitiator) {
+    const dc = pc.createDataChannel("erebus-sync", { ordered: true });
+    wireRtcDataChannel(peerId, dc);
+  } else {
+    pc.ondatachannel = (ev) => wireRtcDataChannel(peerId, ev.channel);
+  }
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      sendRtcSignal({ type: "ice", to: peerId, candidate: ev.candidate });
+    }
+  };
+
+  pc.ontrack = (ev) => {
+    const vid = $("rtcVideo");
+    if (vid && ev.streams && ev.streams[0]) {
+      vid.srcObject = ev.streams[0];
+      vid.muted = false;
+      if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = true;
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+      try { pc.close(); } catch {}
+      rtcPeers.delete(peerId);
+      if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
+    }
+  };
+
+  return pc;
+}
+
+function startRtcStatsLoop() {
+  clearInterval(rtcStatsTimer);
+  rtcStatsTimer = setInterval(async () => {
+    const first = rtcPeers.values().next().value;
+    if (!first) return;
+    try {
+      const report = await first.pc.getStats();
+      let pair = null;
+      const localCands = new Map();
+      const remoteCands = new Map();
+      let videoStat = null;
+      report.forEach((stat) => {
+        if (stat.type === "local-candidate") localCands.set(stat.id, stat);
+        if (stat.type === "remote-candidate") remoteCands.set(stat.id, stat);
+        if (stat.type === "candidate-pair" && (stat.nominated || stat.state === "succeeded")) pair = stat;
+        if ((stat.type === "inbound-rtp" || stat.type === "outbound-rtp") && stat.kind === "video") videoStat = stat;
+      });
+      if (pair) {
+        const lc = localCands.get(pair.localCandidateId);
+        const rc = remoteCands.get(pair.remoteCandidateId);
+        const isRelay = lc?.candidateType === "relay" || rc?.candidateType === "relay";
+        if ($("rtcStatPath")) {
+          $("rtcStatPath").textContent = isRelay ? "CF TURN RELAY" : `P2P DIRECT (${lc?.candidateType || "host"})`;
+        }
+        if ($("rtcStatRtt") && typeof pair.currentRoundTripTime === "number") {
+          $("rtcStatRtt").textContent = `${Math.round(pair.currentRoundTripTime * 1000)} ms`;
+        }
+      }
+      if (videoStat) {
+        const bytes = videoStat.bytesReceived ?? videoStat.bytesSent ?? 0;
+        const now = Date.now();
+        let mbps = "—";
+        if (first.lastTs > 0 && now > first.lastTs) {
+          mbps = `${(((bytes - first.lastBytes) * 8) / ((now - first.lastTs) * 1000)).toFixed(2)} Mbps`;
+        }
+        first.lastBytes = bytes;
+        first.lastTs = now;
+        const fps = videoStat.framesPerSecond ? `${Math.round(videoStat.framesPerSecond)} fps` : "";
+        if ($("rtcStatRate")) $("rtcStatRate").textContent = [mbps, fps].filter(Boolean).join(" · ");
+      }
+    } catch {}
+  }, 2000);
+}
+
+async function joinRtcRoom(role) {
+  disconnectRtc();
+  rtcRole = role;
+  rtcRoom = ($("rtcRoomInput")?.value || "desktop").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "desktop";
+  if ($("rtcRoomInput")) $("rtcRoomInput").value = rtcRoom;
+
+  try {
+    rtcIceConfig = await apiJson("/api/rtc/ice");
+    if ($("rtcIceModeBadge")) {
+      $("rtcIceModeBadge").textContent =
+        rtcIceConfig.mode === "cloudflare-turn" ? "ICE: CF TURN (1TB FREE)" : "ICE: STUN P2P";
+    }
+  } catch (err) {
+    toast(`ICE config warning: ${err.message}`);
+  }
+
+  if (role === "host") {
+    try {
+      rtcLocalStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 60, max: 60 } },
+        audio: true,
+      });
+      const vid = $("rtcVideo");
+      if (vid) {
+        vid.srcObject = rtcLocalStream;
+        vid.muted = true;
+      }
+      if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = true;
+      rtcLocalStream.getVideoTracks()[0]?.addEventListener("ended", () => disconnectRtc());
+    } catch (err) {
+      toast(err.message || "Screen share cancelled");
+      rtcRole = null;
+      return;
+    }
+  }
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${proto}//${location.host}/api/rtc/ws?agent=${encodeURIComponent(activeAgentId)}&room=${encodeURIComponent(rtcRoom)}&role=${role}`;
+  rtcWs = new WebSocket(wsUrl);
+  updateRtcUiState(true);
+  startRtcStatsLoop();
+
+  rtcWs.onmessage = async (ev) => {
+    if (ev.data === "pong") return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+
+    if (msg.type === "rtc_welcome") {
+      rtcSelfPeerId = msg.peer_id;
+      toast(`Joined room "${rtcRoom}" as ${role}`);
+      if (role === "viewer") {
+        const hosts = (msg.peers || []).filter((p) => p.role === "host");
+        for (const h of hosts) sendRtcSignal({ type: "request_offer", to: h.peer_id });
+      } else if (role === "host") {
+        const viewers = (msg.peers || []).filter((p) => p.role === "viewer");
+        for (const v of viewers) {
+          const pc = createRtcPeerConnection(v.peer_id, true);
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sendRtcSignal({ type: "offer", to: v.peer_id, sdp: offer });
+        }
+      }
+      void refreshRtcRooms();
+    } else if (msg.type === "peer_joined") {
+      if (role === "host" && msg.role === "viewer") {
+        const pc = createRtcPeerConnection(msg.peer_id, true);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendRtcSignal({ type: "offer", to: msg.peer_id, sdp: offer });
+      } else if (role === "viewer" && msg.role === "host") {
+        sendRtcSignal({ type: "request_offer", to: msg.peer_id });
+      }
+      void refreshRtcRooms();
+    } else if (msg.type === "request_offer" && role === "host" && msg.from) {
+      const pc = createRtcPeerConnection(msg.from, true);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      sendRtcSignal({ type: "offer", to: msg.from, sdp: offer });
+    } else if (msg.type === "offer" && msg.from && msg.sdp) {
+      const pc = createRtcPeerConnection(msg.from, false);
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendRtcSignal({ type: "answer", to: msg.from, sdp: answer });
+    } else if (msg.type === "answer" && msg.from && msg.sdp) {
+      const entry = rtcPeers.get(msg.from);
+      if (entry) await entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+    } else if (msg.type === "ice" && msg.from && msg.candidate) {
+      const entry = rtcPeers.get(msg.from);
+      if (entry) await entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+    } else if (msg.type === "peer_left" && msg.peer_id) {
+      const entry = rtcPeers.get(msg.peer_id);
+      if (entry) {
+        try { entry.pc.close(); } catch {}
+        rtcPeers.delete(msg.peer_id);
+        if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
+      }
+      void refreshRtcRooms();
+    }
+  };
+
+  rtcWs.onclose = () => {
+    if (rtcWs) disconnectRtc();
+  };
+}
+
+function disconnectRtc() {
+  clearInterval(rtcStatsTimer);
+  rtcStatsTimer = null;
+  if (rtcWs) {
+    const s = rtcWs;
+    rtcWs = null;
+    try { s.close(); } catch {}
+  }
+  for (const entry of rtcPeers.values()) {
+    try { entry.pc.close(); } catch {}
+  }
+  rtcPeers.clear();
+  if (rtcLocalStream) {
+    rtcLocalStream.getTracks().forEach((t) => t.stop());
+    rtcLocalStream = null;
+  }
+  rtcRole = null;
+  updateRtcUiState(false);
 }
 
 async function refreshActivity() {
@@ -1935,7 +2324,39 @@ function wireEvents() {
     await Promise.all([refreshMessages(), refreshStatus()]);
   });
 
-  // Admin: Alarms
+  // Admin: Alarms (+ QuickJS Pre-LLM Hook Dry Run)
+  $("alarmDryRunBtn")?.addEventListener("click", async () => {
+    const code = $("alarmHookCode")?.value.trim() || "";
+    const out = $("alarmHookPreview");
+    if (!code) {
+      toast("Paste or pick a JS hook template first");
+      return;
+    }
+    const btn = $("alarmDryRunBtn");
+    btn.disabled = true;
+    btn.textContent = "Running QuickJS…";
+    try {
+      const res = await apiJson("/api/schedules/test-hook", {
+        method: "POST",
+        body: JSON.stringify({
+          code,
+          name: $("alarmName")?.value.trim() || "Dry Run",
+          prompt: $("alarmPrompt")?.value.trim() || "",
+        }),
+      });
+      if (out) {
+        out.hidden = false;
+        out.textContent = JSON.stringify(res, null, 2);
+      }
+      toast(res.ok ? `Hook → ${res.decision?.action} (${res.durationMs}ms, 0 LLM tokens)` : `Hook error: ${res.error}`);
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "▶ Dry Run Hook (0 Token)";
+    }
+  });
+
   $("alarmForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1946,10 +2367,13 @@ function wireEvents() {
           prompt: $("alarmPrompt").value.trim(),
           delay_seconds: Number($("alarmDelay").value) || 300,
           interval_sec: Number($("alarmInterval").value) || 0,
+          hook_code: $("alarmHookCode")?.value.trim() || "",
         }),
       });
       $("alarmName").value = "";
       $("alarmPrompt").value = "";
+      if ($("alarmHookCode")) $("alarmHookCode").value = "";
+      if ($("alarmHookPreview")) $("alarmHookPreview").hidden = true;
       toast("Alarm armed in Durable Object");
       await Promise.all([refreshAlarms(), refreshStatus()]);
     } catch (err) {
@@ -2115,6 +2539,57 @@ function wireEvents() {
     }
   });
 
+  // Admin: Cloudflare Realtime TURN Config
+  $("turnForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const patch = {};
+    if ($("cfgClearTurn")?.checked) {
+      patch.cf_turn_key_id = "";
+      patch.cf_turn_api_token = "";
+    } else {
+      patch.cf_turn_key_id = $("cfgTurnKeyId")?.value.trim() || "";
+      const tok = $("cfgTurnApiToken")?.value.trim();
+      if (tok) patch.cf_turn_api_token = tok;
+    }
+    try {
+      await apiJson("/api/config", { method: "POST", body: JSON.stringify(patch) });
+      if ($("cfgTurnApiToken")) $("cfgTurnApiToken").value = "";
+      if ($("cfgClearTurn")) $("cfgClearTurn").checked = false;
+      toast("Cloudflare TURN config saved in DO SQLite");
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Remote WebRTC Screen Share (`/remote`)
+  $("rtcHostBtn")?.addEventListener("click", () => void joinRtcRoom("host"));
+  $("rtcViewBtn")?.addEventListener("click", () => void joinRtcRoom("viewer"));
+  $("rtcLeaveBtn")?.addEventListener("click", () => {
+    disconnectRtc();
+    toast("Disconnected from room");
+    void refreshRtcRooms();
+  });
+  $("rtcRefreshRoomsBtn")?.addEventListener("click", () => void refreshRtcRooms());
+  $("rtcClipSendBtn")?.addEventListener("click", () => {
+    const text = $("rtcClipInput")?.value.trim() || "";
+    if (!text) return;
+    let sent = 0;
+    for (const entry of rtcPeers.values()) {
+      if (entry.dc && entry.dc.readyState === "open") {
+        entry.dc.send(JSON.stringify({ type: "clipboard", from: rtcRole || "peer", text }));
+        sent += 1;
+      }
+    }
+    if (sent > 0) {
+      appendRtcClipLog(`You (${rtcRole || "local"})`, text);
+      $("rtcClipInput").value = "";
+      toast(`Sent to ${sent} peer(s) over P2P DataChannel`);
+    } else {
+      toast("No open WebRTC DataChannel peer yet");
+    }
+  });
+
   // Auth Modal
   $("authActionBtn").addEventListener("click", openAuthModal);
   $("authCancelBtn").addEventListener("click", closeAuthModal);
@@ -2164,12 +2639,15 @@ async function boot() {
   if (location.pathname.startsWith("/admin")) {
     activeRoute = "/admin";
     if (location.hash) activeAdminTab = location.hash.slice(1);
+  } else if (location.pathname.startsWith("/remote")) {
+    activeRoute = "/remote";
   }
   wireEvents();
   applyRouteView();
   connectWebSocket();
   await Promise.all([refreshStatus(), refreshMessages(), refreshCommands()]);
   if (activeRoute === "/admin") selectAdminTab(activeAdminTab);
+  else if (activeRoute === "/remote") void refreshRtcRooms();
 }
 
 void boot();

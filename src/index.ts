@@ -664,6 +664,15 @@ export default {
         return stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers }));
       }
 
+      // Authenticated WebRTC Signaling WebSocket (`/api/rtc/ws?room=...&role=host|viewer`)
+      if (pathname === "/api/rtc/ws" && request.method === "GET") {
+        const forwardUrl = new URL(request.url);
+        forwardUrl.pathname = "/internal/rtc-ws";
+        const headers = new Headers(request.headers);
+        headers.set("x-erebus-agent-id", agentId);
+        return stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers }));
+      }
+
       try {
         await stub.setAgentIdentity(agentId);
 
@@ -829,9 +838,31 @@ export default {
           return jsonResponse({ ok: await stub.deleteWebhook(id) });
         }
 
-        // Schedules (DO Alarms)
+        // Schedules (DO Alarms + QuickJS Pre-LLM Hooks)
         if (pathname === "/api/schedules" && request.method === "GET") {
           return jsonResponse({ schedules: await stub.listSchedules() });
+        }
+        if (pathname === "/api/schedules/hook-templates" && request.method === "GET") {
+          return jsonResponse({ templates: await stub.getAlarmHookTemplates() });
+        }
+        if (pathname === "/api/schedules/test-hook" && request.method === "POST") {
+          const body = (await request.json()) as {
+            code?: string;
+            schedule_id?: number;
+            name?: string;
+            prompt?: string;
+            state?: Record<string, unknown>;
+          };
+          if (!body.code?.trim()) return jsonResponse({ error: "code is required" }, 400);
+          return jsonResponse(
+            await stub.testScheduleHook({
+              code: body.code,
+              schedule_id: body.schedule_id,
+              name: body.name,
+              prompt: body.prompt,
+              state: body.state,
+            }),
+          );
         }
         if (pathname === "/api/schedules" && request.method === "POST") {
           const body = (await request.json()) as {
@@ -840,6 +871,7 @@ export default {
             delay_seconds?: number;
             run_at?: number;
             interval_sec?: number;
+            hook_code?: string;
           };
           if (!body.name?.trim() || !body.prompt?.trim()) {
             return jsonResponse({ error: "name and prompt are required" }, 400);
@@ -850,6 +882,7 @@ export default {
             prompt: body.prompt.trim(),
             run_at: runAt,
             interval_sec: Math.max(0, Math.floor(Number(body.interval_sec) || 0)),
+            hook_code: body.hook_code || "",
           });
           return jsonResponse(row);
         }
@@ -859,9 +892,31 @@ export default {
           if (!Number.isInteger(id) || id < 1) return jsonResponse({ error: "Invalid schedule id" }, 400);
           return jsonResponse(await stub.runScheduleNow(id));
         }
+        if (pathname.startsWith("/api/schedules/") && request.method === "PATCH") {
+          const id = Number(pathname.slice("/api/schedules/".length));
+          if (!Number.isInteger(id) || id < 1) return jsonResponse({ error: "Invalid schedule id" }, 400);
+          const body = (await request.json()) as {
+            name?: string;
+            prompt?: string;
+            interval_sec?: number;
+            enabled?: boolean;
+            hook_code?: string;
+            reset_hook_state?: boolean;
+          };
+          return jsonResponse(await stub.updateSchedule(id, body));
+        }
         if (pathname.startsWith("/api/schedules/") && request.method === "DELETE") {
           const id = Number(pathname.slice("/api/schedules/".length));
           return jsonResponse({ ok: await stub.deleteSchedule(id) });
+        }
+
+        // WebRTC TURN ICE Credentials & Active Signaling Rooms
+        if (pathname === "/api/rtc/ice" && request.method === "GET") {
+          const ttl = Number(url.searchParams.get("ttl")) || 3600;
+          return jsonResponse(await stub.getRtcIceConfig(ttl));
+        }
+        if (pathname === "/api/rtc/rooms" && request.method === "GET") {
+          return jsonResponse({ rooms: await stub.listRtcRooms() });
         }
 
         // Outbound MCP Servers
@@ -927,8 +982,13 @@ export default {
       }
     }
 
-    // Blackwall Gate for HTML app routes (`/` and `/admin`)
-    const isAppRoute = pathname === "/" || pathname === "/admin" || pathname.startsWith("/admin/");
+    // Blackwall Gate for HTML app routes (`/`, `/admin`, `/remote`)
+    const isAppRoute =
+      pathname === "/" ||
+      pathname === "/admin" ||
+      pathname.startsWith("/admin/") ||
+      pathname === "/remote" ||
+      pathname.startsWith("/remote/");
     if (isAppRoute) {
       const previewGate = url.searchParams.get("blackwall") === "1";
       if (previewGate || !isAuthorized(request, env)) {

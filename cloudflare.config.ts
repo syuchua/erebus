@@ -28,6 +28,8 @@ export default defineConfig({
         "/",
         "/admin",
         "/admin/*",
+        "/remote",
+        "/remote/*",
         "/.well-known/*",
         "/oauth/*",
         "/auth/*",

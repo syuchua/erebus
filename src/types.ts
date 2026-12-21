@@ -32,6 +32,9 @@ export interface Env {
   /** Optional Email Routing allowlist (comma-separated emails or @domains) & forward address. */
   EMAIL_ALLOWED_SENDERS?: string;
   EMAIL_FORWARD_TO?: string;
+  /** Optional Cloudflare Realtime TURN credentials (1,000 GB/mo free egress). */
+  CF_TURN_KEY_ID?: string;
+  CF_TURN_API_TOKEN?: string;
 }
 
 export type SoulPresetId = "blackwall" | "minimal" | "watchdog" | "custom";
@@ -62,12 +65,20 @@ export interface AgentConfig {
   notify_webhook_url?: string;
   email_auto_triage?: boolean;
   semantic_memory_enabled?: boolean;
+  cf_turn_key_id?: string;
+  cf_turn_api_token?: string;
 }
 
 export interface PublicAgentConfig
   extends Omit<
     AgentConfig,
-    "api_key" | "browser_cdp_ws_url" | "ai_gateway_token" | "bark_url" | "feishu_webhook_url" | "notify_webhook_url"
+    | "api_key"
+    | "browser_cdp_ws_url"
+    | "ai_gateway_token"
+    | "bark_url"
+    | "feishu_webhook_url"
+    | "notify_webhook_url"
+    | "cf_turn_api_token"
   > {
   has_api_key: boolean;
   api_key_hint: string;
@@ -77,6 +88,7 @@ export interface PublicAgentConfig
   bark_url_hint: string;
   has_feishu_webhook: boolean;
   has_notify_webhook: boolean;
+  has_cf_turn: boolean;
 }
 
 export type SoulPresetInfo = {
@@ -149,6 +161,9 @@ export type ScheduleRow = {
   enabled: number;
   last_run_at: number | null;
   last_result: string;
+  hook_code?: string;
+  hook_state?: string;
+  last_hook_status?: string;
 };
 
 export type McpServerRow = {
@@ -221,6 +236,8 @@ export type AgentStatus = {
     r2: boolean;
     email_worker: boolean;
     ai_gateway: boolean;
+    quickjs_hooks: boolean;
+    webrtc_turn: boolean;
     channels: string[];
   };
   next_alarm_at: number | null;

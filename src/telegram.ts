@@ -2,7 +2,110 @@
  * Lightweight zero-dependency Telegram Bot API client for Erebus.
  */
 
-export function chunkTelegramText(text: string, maxLen = 3900): string[] {
+function escapeTelegramHtml(s: string): string {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function escapeTelegramAttr(s: string): string {
+  return escapeTelegramHtml(s).replaceAll('"', "&quot;");
+}
+
+function formatTelegramInlineMarkdown(line: string): string {
+  // Protect inline `code` spans first using private-use placeholders so bold/italic won't touch them.
+  const codeSpans: string[] = [];
+  let text = line.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+    const idx = codeSpans.push(`<code>${escapeTelegramHtml(code)}</code>`) - 1;
+    return `\uE000C${idx}\uE001`;
+  });
+
+  // Protect safe markdown links [label](https://...)
+  const links: string[] = [];
+  text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
+    const idx = links.push(`<a href="${escapeTelegramAttr(url)}">${escapeTelegramHtml(label)}</a>`) - 1;
+    return `\uE000L${idx}\uE001`;
+  });
+
+  text = escapeTelegramHtml(text);
+  // Bold **...** and __...__
+  text = text.replace(/\*\*([^\n*]+(?:\*(?!\*)[^\n*]*)*)\*\*/g, "<b>$1</b>");
+  text = text.replace(/(^|[\s(>])__([^\n_]+)__(?=$|[\s.,;:!?<)])/g, "$1<b>$2</b>");
+  // Strikethrough ~~...~~
+  text = text.replace(/~~([^\n~]+)~~/g, "<s>$1</s>");
+  // Italic *...* (avoid matching bullet `* ` or empty **)
+  text = text.replace(/(^|[\s(>])\*([^\s*](?:[^\n*]*[^\s*])?)\*(?=$|[\s.,;:!?<)])/g, "$1<i>$2</i>");
+
+  text = text.replace(/\uE000L(\d+)\uE001/g, (_m, i: string) => links[Number(i)] || "");
+  text = text.replace(/\uE000C(\d+)\uE001/g, (_m, i: string) => codeSpans[Number(i)] || "");
+  return text;
+}
+
+/**
+ * Converts standard LLM Markdown to Telegram's safe HTML subset (`parse_mode: "HTML"`).
+ */
+export function markdownToTelegramHtml(input: string): string {
+  const src = String(input || "").replace(/\r\n/g, "\n");
+  if (!src) return "";
+
+  const out: string[] = [];
+  const fenceRe = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+
+  const pushProseSegment = (segment: string) => {
+    const lines = segment.split("\n");
+    let quoteBuf: string[] = [];
+    const flushQuote = () => {
+      if (quoteBuf.length === 0) return;
+      out.push(`<blockquote>${quoteBuf.join("\n")}</blockquote>`);
+      quoteBuf = [];
+    };
+
+    for (const rawLine of lines) {
+      const qm = /^>\s?(.*)$/.exec(rawLine);
+      if (qm) {
+        quoteBuf.push(formatTelegramInlineMarkdown(qm[1]));
+        continue;
+      }
+      flushQuote();
+
+      if (/^\s*([-*_])\1{2,}\s*$/.test(rawLine)) {
+        out.push("──────────");
+        continue;
+      }
+      const hm = /^\s*#{1,6}\s+(.+)$/.exec(rawLine);
+      if (hm) {
+        out.push(`<b>${formatTelegramInlineMarkdown(hm[1].trim())}</b>`);
+        continue;
+      }
+      const bm = /^(\s*)[-*]\s+(.+)$/.exec(rawLine);
+      if (bm) {
+        const indent = bm[1].length >= 2 ? "  " : "";
+        out.push(`${indent}• ${formatTelegramInlineMarkdown(bm[2])}`);
+        continue;
+      }
+      out.push(formatTelegramInlineMarkdown(rawLine));
+    }
+    flushQuote();
+  };
+
+  while ((match = fenceRe.exec(src)) !== null) {
+    if (match.index > lastIdx) {
+      pushProseSegment(src.slice(lastIdx, match.index));
+    }
+    const lang = (match[1] || "").trim().replace(/[^a-zA-Z0-9_+-]/g, "");
+    const code = escapeTelegramHtml(match[2].replace(/\n$/, ""));
+    out.push(lang ? `<pre><code class="language-${lang}">${code}</code></pre>` : `<pre><code>${code}</code></pre>`);
+    lastIdx = fenceRe.lastIndex;
+  }
+
+  if (lastIdx < src.length) {
+    pushProseSegment(src.slice(lastIdx));
+  }
+
+  return out.join("\n");
+}
+
+export function chunkTelegramText(text: string, maxLen = 3500): string[] {
   const chunks: string[] = [];
   let rest = String(text || "(empty response)");
   while (rest.length > 0) {
@@ -12,6 +115,13 @@ export function chunkTelegramText(text: string, maxLen = 3900): string[] {
     }
     let cut = rest.lastIndexOf("\n", maxLen);
     if (cut < Math.floor(maxLen / 4)) cut = maxLen;
+    // Avoid splitting in the middle of a fenced code block if an earlier fence boundary exists.
+    const candidate = rest.slice(0, cut);
+    const fenceCount = (candidate.match(/```/g) || []).length;
+    if (fenceCount % 2 === 1) {
+      const lastFence = candidate.lastIndexOf("```");
+      if (lastFence > Math.floor(maxLen / 4)) cut = lastFence;
+    }
     chunks.push(rest.slice(0, cut));
     rest = rest.slice(cut).trimStart();
   }
@@ -22,23 +132,47 @@ export async function sendTelegramMessage(
   botToken: string,
   chatId: string | number,
   text: string,
-  { replyToMessageId, fetchImpl = fetch }: { replyToMessageId?: number; fetchImpl?: typeof fetch } = {},
+  {
+    replyToMessageId,
+    parseMode = "HTML",
+    fetchImpl = fetch,
+  }: { replyToMessageId?: number; parseMode?: "HTML" | "plain"; fetchImpl?: typeof fetch } = {},
 ): Promise<boolean> {
   if (!botToken || !chatId) return false;
-  const chunks = chunkTelegramText(text, 3900);
+  const chunks = chunkTelegramText(text, 3400);
 
   let ok = true;
   for (let i = 0; i < chunks.length; i++) {
-    const resp = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    const rawChunk = chunks[i];
+    const htmlChunk = parseMode === "HTML" ? markdownToTelegramHtml(rawChunk) : "";
+    const useHtml = parseMode === "HTML" && htmlChunk.length > 0 && htmlChunk.length <= 4050;
+
+    let resp = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         chat_id: chatId,
-        text: chunks[i],
+        text: useHtml ? htmlChunk : rawChunk.slice(0, 4000),
+        ...(useHtml ? { parse_mode: "HTML" } : {}),
         disable_web_page_preview: true,
         ...(i === 0 && replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
       }),
     }).catch(() => null);
+
+    // Safe automatic fallback to plain text if Telegram rejects HTML entities (HTTP 400).
+    if (useHtml && (!resp || resp.status === 400)) {
+      resp = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: rawChunk.slice(0, 4000),
+          disable_web_page_preview: true,
+          ...(i === 0 && replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+        }),
+      }).catch(() => null);
+    }
+
     if (!resp || !resp.ok) ok = false;
   }
   return ok;

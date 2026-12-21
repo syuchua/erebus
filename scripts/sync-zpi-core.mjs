@@ -27,6 +27,13 @@ const localDts = path.join(localZpi, "packages", "zpi-core", "index.d.ts");
 
 fs.mkdirSync(vendorDir, { recursive: true });
 
+// Copy QuickJS-WASM binary into src/vendor/quickjs.wasm so @cloudflare/vite-plugin bundles it as a native .wasm module.
+const quickjsSrc = path.join(root, "node_modules", "@jitl", "quickjs-wasmfile-release-sync", "dist", "emscripten-module.wasm");
+const quickjsDest = path.join(vendorDir, "quickjs.wasm");
+if (fs.existsSync(quickjsSrc)) {
+  fs.copyFileSync(quickjsSrc, quickjsDest);
+}
+
 if (fs.existsSync(localWasm) && fs.existsSync(localMjs)) {
   fs.copyFileSync(localWasm, wasmDest);
   fs.copyFileSync(localMjs, mjsDest);

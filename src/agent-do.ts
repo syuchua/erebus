@@ -14,6 +14,16 @@ import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "./browser-c
 import { runEdgeShellWasm } from "./edge-shell-host.ts";
 import { closeBrowserRunSession, earliestAlarmTime, runtimeJobRetryDelay } from "./runtime-jobs.ts";
 import edgeShellWasm from "./vendor/edge-shell.wasm";
+import quickjsWasm from "./vendor/quickjs.wasm";
+import { ALARM_HOOK_TEMPLATES, runSandboxedAlarmHook, type AlarmHookRunResult } from "./alarm-hook.ts";
+import {
+  mintCloudflareTurnIceServers,
+  parseRtcSignalMessage,
+  sanitizeRtcRole,
+  sanitizeRtcRoom,
+  type RtcIceConfig,
+  type RtcPeerMeta,
+} from "./webrtc.ts";
 import {
   deleteTelegramMessage,
   editTelegramMessage,
@@ -111,17 +121,37 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
   },
   {
     name: "schedule_create",
-    description: "Schedule a one-shot or recurring Durable Object alarm that will wake Erebus up to execute a prompt and optionally notify Telegram.",
+    description:
+      "Schedule a one-shot or recurring Durable Object alarm. Optionally attach a sandboxed QuickJS `hook_code` that runs BEFORE waking the LLM (0 tokens when returning `{ action: 'skip' }` or `{ action: 'notify', title, body }`; wakes LLM only on `{ action: 'llm', prompt }`). Hook receives `ctx` with `await ctx.fetch(url)`, `await ctx.fetchJson(url)`, `await ctx.sha256(str)`, `ctx.state.get/set(k,v)`, `ctx.log(...)`.",
     parameters: {
       type: "object",
       properties: {
         name: { type: "string", description: "Short label for this schedule" },
-        prompt: { type: "string", description: "Instruction Erebus will run when the alarm fires" },
+        prompt: { type: "string", description: "Default instruction Erebus runs when waking LLM" },
         delay_seconds: { type: "integer", minimum: 10, maximum: 31536000, description: "Seconds from now to first run" },
         run_at_iso: { type: "string", description: "Optional ISO-8601 timestamp for first run (overrides delay_seconds)" },
         interval_seconds: { type: "integer", minimum: 0, maximum: 2592000, description: "0 for one-shot; >=60 for recurring interval" },
+        hook_code: { type: "string", description: "Optional sandboxed JavaScript pre-LLM hook body returning { action: 'skip' | 'notify' | 'llm', ... }" },
       },
       required: ["name", "prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "schedule_update",
+    description: "Update an existing Durable Object alarm's prompt, interval, enabled flag, or QuickJS pre-LLM `hook_code` (pass empty string to clear hook).",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "integer", minimum: 1 },
+        name: { type: "string" },
+        prompt: { type: "string" },
+        interval_seconds: { type: "integer", minimum: 0, maximum: 2592000 },
+        enabled: { type: "boolean" },
+        hook_code: { type: "string" },
+        reset_hook_state: { type: "boolean" },
+      },
+      required: ["id"],
       additionalProperties: false,
     },
   },
@@ -485,6 +515,17 @@ export class ErebusAgent extends DurableObject<Env> {
       if (!memCols.some((c) => c.name === "embedding")) {
         this.sql.exec("ALTER TABLE memories ADD COLUMN embedding BLOB");
       }
+      // Safe online migration for QuickJS pre-LLM alarm hooks.
+      const schedCols = this.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
+      if (!schedCols.some((c) => c.name === "hook_code")) {
+        this.sql.exec("ALTER TABLE schedules ADD COLUMN hook_code TEXT NOT NULL DEFAULT ''");
+      }
+      if (!schedCols.some((c) => c.name === "hook_state")) {
+        this.sql.exec("ALTER TABLE schedules ADD COLUMN hook_state TEXT NOT NULL DEFAULT '{}'");
+      }
+      if (!schedCols.some((c) => c.name === "last_hook_status")) {
+        this.sql.exec("ALTER TABLE schedules ADD COLUMN last_hook_status TEXT NOT NULL DEFAULT ''");
+      }
       // Constructor initialization runs for fetch, RPC, WebSocket and alarm entrypoints.
       // Recompute the platform's single alarm from durable rows after eviction/deploy.
       await this.reconcileAlarm();
@@ -532,6 +573,24 @@ export class ErebusAgent extends DurableObject<Env> {
     }
   }
 
+  private readRtcMeta(ws: WebSocket): RtcPeerMeta | null {
+    try {
+      const att = ws.deserializeAttachment() as RtcPeerMeta | null;
+      return att && att.kind === "rtc" ? att : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private getRtcRoomPeers(room: string): Array<{ ws: WebSocket; meta: RtcPeerMeta }> {
+    const out: Array<{ ws: WebSocket; meta: RtcPeerMeta }> = [];
+    for (const sock of this.ctx.getWebSockets(`rtc:${room}`)) {
+      const meta = this.readRtcMeta(sock);
+      if (meta) out.push({ ws: sock, meta });
+    }
+    return out;
+  }
+
   override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
     if (typeof message !== "string") return;
     if (message === "ping") {
@@ -540,6 +599,36 @@ export class ErebusAgent extends DurableObject<Env> {
       } catch {}
       return;
     }
+
+    const rtcMeta = this.readRtcMeta(ws);
+    if (rtcMeta) {
+      const sig = parseRtcSignalMessage(message);
+      if (!sig) return;
+      if (sig.type === "ping") {
+        try {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+        } catch {}
+        return;
+      }
+      const peers = this.getRtcRoomPeers(rtcMeta.room);
+      const envelope = JSON.stringify({
+        ...sig,
+        from: rtcMeta.peerId,
+        from_role: rtcMeta.role,
+        from_label: rtcMeta.label,
+        room: rtcMeta.room,
+        ts: Date.now(),
+      });
+      for (const peer of peers) {
+        if (peer.meta.peerId === rtcMeta.peerId) continue;
+        if (sig.to && peer.meta.peerId !== sig.to) continue;
+        try {
+          peer.ws.send(envelope);
+        } catch {}
+      }
+      return;
+    }
+
     try {
       const parsed = JSON.parse(message) as { type?: string };
       if (parsed.type === "ping") {
@@ -549,15 +638,83 @@ export class ErebusAgent extends DurableObject<Env> {
   }
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    const rtcMeta = this.readRtcMeta(ws);
+    if (rtcMeta) {
+      const leaveMsg = JSON.stringify({
+        type: "peer_left",
+        peer_id: rtcMeta.peerId,
+        role: rtcMeta.role,
+        room: rtcMeta.room,
+        ts: Date.now(),
+      });
+      for (const peer of this.getRtcRoomPeers(rtcMeta.room)) {
+        if (peer.meta.peerId === rtcMeta.peerId) continue;
+        try {
+          peer.ws.send(leaveMsg);
+        } catch {}
+      }
+    }
     try {
       ws.close(code || 1000, reason || "");
     } catch {}
   }
 
   override webSocketError(ws: WebSocket): void {
+    this.webSocketClose(ws, 1011, "socket error");
+  }
+
+  private handleRtcWebSocketUpgrade(request: Request): Response {
+    const upgrade = request.headers.get("upgrade") || "";
+    if (upgrade.toLowerCase() !== "websocket") {
+      return new Response("Expected Upgrade: websocket", { status: 426 });
+    }
+    const url = new URL(request.url);
+    const room = sanitizeRtcRoom(url.searchParams.get("room"));
+    const role = sanitizeRtcRole(url.searchParams.get("role"));
+    const label = (url.searchParams.get("label") || (role === "host" ? "Host Screen" : "Viewer")).trim().slice(0, 48);
+    const peerId = randomToken(role === "host" ? "host" : "view", 6);
+
+    const existingPeers = this.getRtcRoomPeers(room);
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    const meta: RtcPeerMeta = { kind: "rtc", room, peerId, role, label, joinedAt: Date.now() };
+    this.ctx.acceptWebSocket(server, ["rtc", `rtc:${room}`]);
+    server.serializeAttachment(meta);
+
     try {
-      ws.close(1011, "socket error");
+      server.send(
+        JSON.stringify({
+          type: "rtc_welcome",
+          room,
+          peer_id: peerId,
+          role,
+          peers: existingPeers.map((p) => ({
+            peer_id: p.meta.peerId,
+            role: p.meta.role,
+            label: p.meta.label,
+            joined_at: p.meta.joinedAt,
+          })),
+          ts: Date.now(),
+        }),
+      );
     } catch {}
+
+    const joinMsg = JSON.stringify({
+      type: "peer_joined",
+      peer_id: peerId,
+      role,
+      label,
+      room,
+      ts: Date.now(),
+    });
+    for (const peer of existingPeers) {
+      try {
+        peer.ws.send(joinMsg);
+      } catch {}
+    }
+
+    this.logActivity("webrtc", `RTC ${role} joined room "${room}" (${peerId})`);
+    return new Response(null, { status: 101, webSocket: client });
   }
 
   private handleWebSocketUpgrade(request: Request): Response {
@@ -669,6 +826,8 @@ export class ErebusAgent extends DurableObject<Env> {
       notify_webhook_url: "",
       email_auto_triage: true,
       semantic_memory_enabled: Boolean(this.env.AI),
+      cf_turn_key_id: this.env.CF_TURN_KEY_ID || "",
+      cf_turn_api_token: this.env.CF_TURN_API_TOKEN || "",
     };
     if (!raw) return defaults;
     try {
@@ -717,6 +876,8 @@ export class ErebusAgent extends DurableObject<Env> {
         notify_webhook_url: parsed.notify_webhook_url ?? defaults.notify_webhook_url,
         email_auto_triage: parsed.email_auto_triage ?? defaults.email_auto_triage,
         semantic_memory_enabled: parsed.semantic_memory_enabled ?? defaults.semantic_memory_enabled,
+        cf_turn_key_id: parsed.cf_turn_key_id ?? defaults.cf_turn_key_id,
+        cf_turn_api_token: parsed.cf_turn_api_token ?? defaults.cf_turn_api_token,
       };
     } catch {
       return defaults;
@@ -731,6 +892,7 @@ export class ErebusAgent extends DurableObject<Env> {
       bark_url,
       feishu_webhook_url,
       notify_webhook_url,
+      cf_turn_api_token,
       ...rest
     } = cfg;
     return {
@@ -743,6 +905,7 @@ export class ErebusAgent extends DurableObject<Env> {
       bark_url_hint: bark_url ? maskKey(bark_url) : "",
       has_feishu_webhook: Boolean(feishu_webhook_url),
       has_notify_webhook: Boolean(notify_webhook_url),
+      has_cf_turn: Boolean(cfg.cf_turn_key_id && cf_turn_api_token),
     };
   }
 
@@ -972,10 +1135,27 @@ export class ErebusAgent extends DurableObject<Env> {
         if (intervalSec > 0 && intervalSec < 60) {
           return { output: "Recurring interval_seconds must be at least 60 seconds (or 0 for one-shot).", is_error: true };
         }
-        const row = await this.createSchedule({ name, prompt, run_at: runAt, interval_sec: intervalSec });
+        const hookCode = typeof args.hook_code === "string" ? args.hook_code.trim() : "";
+        const row = await this.createSchedule({ name, prompt, run_at: runAt, interval_sec: intervalSec, hook_code: hookCode });
         return {
-          output: `Scheduled #${row.id} "${row.name}" for ${new Date(row.run_at).toISOString()}${row.interval_sec ? ` (every ${row.interval_sec}s)` : " (one-shot)"}`,
+          output: `Scheduled #${row.id} "${row.name}" for ${new Date(row.run_at).toISOString()}${row.interval_sec ? ` (every ${row.interval_sec}s)` : " (one-shot)"}${hookCode ? " [QuickJS pre-LLM hook attached]" : ""}`,
           hint: "schedule_create",
+        };
+      }
+      case "schedule_update": {
+        const id = Number(args.id);
+        if (!Number.isInteger(id) || id < 1) return { output: "Valid numeric schedule id is required", is_error: true };
+        const updated = await this.updateSchedule(id, {
+          name: typeof args.name === "string" ? args.name : undefined,
+          prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+          interval_sec: args.interval_seconds !== undefined ? Number(args.interval_seconds) : undefined,
+          enabled: typeof args.enabled === "boolean" ? args.enabled : undefined,
+          hook_code: typeof args.hook_code === "string" ? args.hook_code : undefined,
+          reset_hook_state: args.reset_hook_state === true,
+        });
+        return {
+          output: `Updated schedule #${updated.id} "${updated.name}"${updated.hook_code ? " [QuickJS hook active]" : " [no hook]"}`,
+          hint: "schedule_update",
         };
       }
       case "schedule_list": {
@@ -985,7 +1165,7 @@ export class ErebusAgent extends DurableObject<Env> {
           output: rows
             .map(
               (s) =>
-                `#${s.id} [${s.enabled ? "ACTIVE" : "DONE"}] ${s.name} · next=${new Date(s.run_at).toISOString()}${s.interval_sec ? ` · every ${s.interval_sec}s` : ""}\nPrompt: ${s.prompt}`,
+                `#${s.id} [${s.enabled ? "ACTIVE" : "DONE"}] ${s.name} · next=${new Date(s.run_at).toISOString()}${s.interval_sec ? ` · every ${s.interval_sec}s` : ""}${s.hook_code ? ` · QuickJS Hook (${s.last_hook_status || "armed"})` : ""}\nPrompt: ${s.prompt}`,
             )
             .join("\n---\n"),
         };
@@ -1712,10 +1892,86 @@ export class ErebusAgent extends DurableObject<Env> {
     }
   }
 
-  private async executeScheduleJob(job: ScheduleRow, source: "alarm" | "manual"): Promise<{ ok: boolean; text: string; error?: string }> {
+  private async executeScheduleJob(job: ScheduleRow, source: "alarm" | "manual"): Promise<{ ok: boolean; text: string; error?: string; hook_action?: string }> {
     const now = Date.now();
     try {
-      const res = await this.runPrompt(`[Scheduled Alarm: ${job.name}]\n${job.prompt}`, source === "alarm" ? "alarm" : "manual_alarm");
+      let promptToRun = job.prompt;
+
+      // Optional QuickJS-WASM pre-LLM routing hook (runs at 0 LLM tokens!)
+      if (job.hook_code && job.hook_code.trim()) {
+        let prevState: Record<string, unknown> = {};
+        try {
+          prevState = JSON.parse(job.hook_state || "{}") as Record<string, unknown>;
+        } catch {}
+
+        const hookRes = await runSandboxedAlarmHook({
+          code: job.hook_code,
+          schedule: { id: job.id, name: job.name, prompt: job.prompt },
+          state: prevState,
+          wasmModule: quickjsWasm,
+        });
+
+        if (!hookRes.ok || !hookRes.decision) {
+          const hErr = hookRes.error || "Hook execution failed";
+          this.sql.exec(
+            "UPDATE schedules SET last_run_at = ?, last_result = ?, last_hook_status = ? WHERE id = ?",
+            now,
+            `Hook Error: ${hErr}`,
+            `error (${hookRes.durationMs}ms): ${hErr.slice(0, 180)}`,
+            job.id,
+          );
+          this.logActivity("error", `Alarm hook "${job.name}" failed`, hErr);
+          return { ok: false, text: "", error: `Hook error: ${hErr}`, hook_action: "error" };
+        }
+
+        const nextStateJson = JSON.stringify(hookRes.nextState || {});
+        const d = hookRes.decision;
+
+        if (d.action === "skip") {
+          const note = d.note || "No change detected";
+          const statusLine = `skip · 0 tokens · ${hookRes.durationMs}ms · ${note}`;
+          this.sql.exec(
+            "UPDATE schedules SET last_run_at = ?, last_result = ?, hook_state = ?, last_hook_status = ? WHERE id = ?",
+            now,
+            `[Hook skipped · 0 LLM tokens] ${note}`,
+            nextStateJson,
+            statusLine.slice(0, 240),
+            job.id,
+          );
+          this.logActivity("alarm", `Hook skipped "${job.name}" (0 tokens)`, note);
+          return { ok: true, text: `[Hook skipped · 0 LLM tokens] ${note}`, hook_action: "skip" };
+        }
+
+        if (d.action === "notify") {
+          const title = d.title ? `⚡ [${job.name}] ${d.title}` : `⚡ [Erebus · ${job.name}]`;
+          const body = d.body || "(empty notification)";
+          const statusLine = `notify · 0 tokens · ${hookRes.durationMs}ms`;
+          this.sql.exec(
+            "UPDATE schedules SET last_run_at = ?, last_result = ?, hook_state = ?, last_hook_status = ? WHERE id = ?",
+            now,
+            body.slice(0, 2000),
+            nextStateJson,
+            statusLine,
+            job.id,
+          );
+          this.logActivity("alarm", `Hook notified "${job.name}" (0 tokens)`, body.slice(0, 240));
+          this.broadcastWs({ type: "alarm_fired", id: job.id, name: job.name, text: body, ts: now });
+          await this.dispatchNotification(title, body, "alarm_hook");
+          return { ok: true, text: body, hook_action: "notify" };
+        }
+
+        // action === "llm": save updated hook state and wake LLM with custom or default prompt
+        const llmStatus = `llm · ${hookRes.durationMs}ms${d.note ? ` · ${d.note}` : ""}`;
+        this.sql.exec(
+          "UPDATE schedules SET hook_state = ?, last_hook_status = ? WHERE id = ?",
+          nextStateJson,
+          llmStatus.slice(0, 240),
+          job.id,
+        );
+        if (d.prompt) promptToRun = d.prompt;
+      }
+
+      const res = await this.runPrompt(`[Scheduled Alarm: ${job.name}]\n${promptToRun}`, source === "alarm" ? "alarm" : "manual_alarm");
       const summary = res.text.slice(0, 2000);
       this.sql.exec("UPDATE schedules SET last_run_at = ?, last_result = ? WHERE id = ?", now, summary, job.id);
       this.logActivity("alarm", `Ran schedule "${job.name}"`, summary);
@@ -1728,7 +1984,7 @@ export class ErebusAgent extends DurableObject<Env> {
       });
 
       await this.dispatchNotification(`⏰ [Erebus · ${job.name}]`, res.text || "(empty reply)", "alarm");
-      return { ok: true, text: res.text };
+      return { ok: true, text: res.text, hook_action: job.hook_code?.trim() ? "llm" : undefined };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.sql.exec("UPDATE schedules SET last_run_at = ?, last_result = ? WHERE id = ?", now, `Error: ${msg}`, job.id);
@@ -1750,7 +2006,7 @@ export class ErebusAgent extends DurableObject<Env> {
     await this.drainRuntimeJobs(now);
     const due = this.sql
       .exec<ScheduleRow>(
-        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result FROM schedules WHERE enabled = 1 AND run_at <= ? ORDER BY run_at ASC",
+        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result, hook_code, hook_state, last_hook_status FROM schedules WHERE enabled = 1 AND run_at <= ? ORDER BY run_at ASC",
         now + 1_000,
       )
       .toArray();
@@ -1768,16 +2024,76 @@ export class ErebusAgent extends DurableObject<Env> {
     await this.reconcileAlarm();
   }
 
-  async runScheduleNow(id: number): Promise<{ ok: boolean; name: string; text: string; error?: string }> {
+  async runScheduleNow(id: number): Promise<{ ok: boolean; name: string; text: string; error?: string; hook_action?: string }> {
     const job = this.sql
       .exec<ScheduleRow>(
-        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result FROM schedules WHERE id = ?",
+        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result, hook_code, hook_state, last_hook_status FROM schedules WHERE id = ?",
         id,
       )
       .toArray()[0];
     if (!job) throw new Error(`Schedule #${id} not found`);
     const result = await this.executeScheduleJob(job, "manual");
-    return { ok: result.ok, name: job.name, text: result.text, ...(result.error ? { error: result.error } : {}) };
+    return {
+      ok: result.ok,
+      name: job.name,
+      text: result.text,
+      ...(result.hook_action ? { hook_action: result.hook_action } : {}),
+      ...(result.error ? { error: result.error } : {}),
+    };
+  }
+
+  getAlarmHookTemplates() {
+    return ALARM_HOOK_TEMPLATES;
+  }
+
+  async testScheduleHook(input: {
+    code: string;
+    schedule_id?: number;
+    name?: string;
+    prompt?: string;
+    state?: Record<string, unknown>;
+  }): Promise<AlarmHookRunResult> {
+    let baseState: Record<string, unknown> = input.state || {};
+    let schedInfo = { id: input.schedule_id || 0, name: input.name || "Dry Run Hook", prompt: input.prompt || "" };
+    if (input.schedule_id && !input.state) {
+      const existing = this.sql
+        .exec<ScheduleRow>("SELECT id, name, prompt, hook_state FROM schedules WHERE id = ?", input.schedule_id)
+        .toArray()[0];
+      if (existing) {
+        schedInfo = { id: existing.id, name: existing.name, prompt: existing.prompt };
+        try {
+          baseState = JSON.parse(existing.hook_state || "{}") as Record<string, unknown>;
+        } catch {}
+      }
+    }
+    return runSandboxedAlarmHook({
+      code: input.code,
+      schedule: schedInfo,
+      state: baseState,
+      wasmModule: quickjsWasm,
+    });
+  }
+
+  async getRtcIceConfig(ttl = 3600): Promise<RtcIceConfig> {
+    const cfg = this.loadConfig();
+    return mintCloudflareTurnIceServers(
+      cfg.cf_turn_key_id || this.env.CF_TURN_KEY_ID,
+      cfg.cf_turn_api_token || this.env.CF_TURN_API_TOKEN,
+      { ttl, customIdentifier: `erebus-${this.getAgentId()}` },
+    );
+  }
+
+  listRtcRooms(): Array<{ room: string; hosts: number; viewers: number }> {
+    const counts = new Map<string, { hosts: number; viewers: number }>();
+    for (const sock of this.ctx.getWebSockets("rtc")) {
+      const meta = this.readRtcMeta(sock);
+      if (!meta) continue;
+      const cur = counts.get(meta.room) || { hosts: 0, viewers: 0 };
+      if (meta.role === "host") cur.hosts += 1;
+      else cur.viewers += 1;
+      counts.set(meta.room, cur);
+    }
+    return Array.from(counts.entries()).map(([room, c]) => ({ room, ...c }));
   }
 
   // -------------------------------------------------------------------------
@@ -2380,6 +2696,8 @@ export class ErebusAgent extends DurableObject<Env> {
         r2: Boolean(this.env.EREBUS_R2),
         email_worker: true,
         ai_gateway: Boolean(cfg.ai_gateway_url),
+        quickjs_hooks: true,
+        webrtc_turn: Boolean((cfg.cf_turn_key_id || this.env.CF_TURN_KEY_ID) && (cfg.cf_turn_api_token || this.env.CF_TURN_API_TOKEN)),
         channels,
       },
       next_alarm_at: nextAlarm,
@@ -2480,6 +2798,8 @@ export class ErebusAgent extends DurableObject<Env> {
       notify_webhook_url: cleanNotifyUrl !== undefined ? cleanNotifyUrl : (cur.notify_webhook_url || ""),
       email_auto_triage: patch.email_auto_triage ?? cur.email_auto_triage ?? true,
       semantic_memory_enabled: patch.semantic_memory_enabled ?? cur.semantic_memory_enabled ?? Boolean(this.env.AI),
+      cf_turn_key_id: patch.cf_turn_key_id !== undefined ? patch.cf_turn_key_id.trim() : (cur.cf_turn_key_id || ""),
+      cf_turn_api_token: patch.cf_turn_api_token !== undefined ? patch.cf_turn_api_token.trim() : (cur.cf_turn_api_token || ""),
     };
     this.setKv("config", JSON.stringify(next));
 
@@ -2981,7 +3301,7 @@ export class ErebusAgent extends DurableObject<Env> {
   listSchedules(): ScheduleRow[] {
     return this.sql
       .exec<ScheduleRow>(
-        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result FROM schedules ORDER BY enabled DESC, run_at ASC",
+        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result, hook_code, hook_state, last_hook_status FROM schedules ORDER BY enabled DESC, run_at ASC",
       )
       .toArray();
   }
@@ -2991,19 +3311,74 @@ export class ErebusAgent extends DurableObject<Env> {
     prompt: string;
     run_at: number;
     interval_sec?: number;
+    hook_code?: string;
   }): Promise<ScheduleRow> {
+    const cleanHook = (input.hook_code || "").trim();
     const row = this.sql
       .exec<ScheduleRow>(
-        "INSERT INTO schedules (name, prompt, run_at, interval_sec, enabled, last_result) VALUES (?, ?, ?, ?, 1, '') RETURNING id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result",
+        "INSERT INTO schedules (name, prompt, run_at, interval_sec, enabled, last_result, hook_code, hook_state, last_hook_status) VALUES (?, ?, ?, ?, 1, '', ?, '{}', '') RETURNING id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result, hook_code, hook_state, last_hook_status",
         input.name,
         input.prompt,
         input.run_at,
         input.interval_sec || 0,
+        cleanHook,
       )
       .one();
     await this.reconcileAlarm();
-    this.logActivity("schedule", `Created alarm "${row.name}" for ${new Date(row.run_at).toISOString()}`);
+    this.logActivity(
+      "schedule",
+      `Created alarm "${row.name}"${cleanHook ? " (+QuickJS hook)" : ""} for ${new Date(row.run_at).toISOString()}`,
+    );
     return row;
+  }
+
+  async updateSchedule(
+    id: number,
+    patch: {
+      name?: string;
+      prompt?: string;
+      interval_sec?: number;
+      enabled?: boolean;
+      hook_code?: string;
+      reset_hook_state?: boolean;
+    },
+  ): Promise<ScheduleRow> {
+    const cur = this.sql
+      .exec<ScheduleRow>(
+        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result, hook_code, hook_state, last_hook_status FROM schedules WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    if (!cur) throw new Error(`Schedule #${id} not found`);
+
+    const nextName = patch.name !== undefined && patch.name.trim() ? patch.name.trim() : cur.name;
+    const nextPrompt = patch.prompt !== undefined && patch.prompt.trim() ? patch.prompt.trim() : cur.prompt;
+    const nextInterval =
+      patch.interval_sec !== undefined && Number.isFinite(patch.interval_sec)
+        ? Math.max(0, Math.floor(patch.interval_sec))
+        : cur.interval_sec;
+    const nextEnabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled;
+    const nextHookCode = patch.hook_code !== undefined ? patch.hook_code.trim() : (cur.hook_code || "");
+    const nextHookState = patch.reset_hook_state ? "{}" : (cur.hook_state || "{}");
+
+    this.sql.exec(
+      "UPDATE schedules SET name = ?, prompt = ?, interval_sec = ?, enabled = ?, hook_code = ?, hook_state = ? WHERE id = ?",
+      nextName,
+      nextPrompt,
+      nextInterval,
+      nextEnabled,
+      nextHookCode,
+      nextHookState,
+      id,
+    );
+    await this.reconcileAlarm();
+    this.logActivity("schedule", `Updated alarm #${id} "${nextName}"${nextHookCode ? " (+QuickJS hook)" : ""}`);
+    return this.sql
+      .exec<ScheduleRow>(
+        "SELECT id, name, prompt, run_at, interval_sec, enabled, last_run_at, last_result, hook_code, hook_state, last_hook_status FROM schedules WHERE id = ?",
+        id,
+      )
+      .one();
   }
 
   async deleteSchedule(id: number): Promise<boolean> {
@@ -3585,6 +3960,9 @@ export class ErebusAgent extends DurableObject<Env> {
 
     if (request.method === "GET" && url.pathname === "/internal/ws") {
       return this.handleWebSocketUpgrade(request);
+    }
+    if (request.method === "GET" && url.pathname === "/internal/rtc-ws") {
+      return this.handleRtcWebSocketUpgrade(request);
     }
     if (request.method === "POST" && url.pathname === "/internal/chat") {
       return this.handleStreamingChat(request);

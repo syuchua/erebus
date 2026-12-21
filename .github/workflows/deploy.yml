@@ -81,6 +81,8 @@ jobs:
           AI_GATEWAY_TOKEN: ${{ secrets.AI_GATEWAY_TOKEN }}
           EMAIL_ALLOWED_SENDERS: ${{ secrets.EMAIL_ALLOWED_SENDERS }}
           EMAIL_FORWARD_TO: ${{ secrets.EMAIL_FORWARD_TO }}
+          CF_TURN_KEY_ID: ${{ secrets.CF_TURN_KEY_ID }}
+          CF_TURN_API_TOKEN: ${{ secrets.CF_TURN_API_TOKEN }}
         run: |
           node -e '
             const fs = require("node:fs");
@@ -98,7 +100,9 @@ jobs:
               "AI_GATEWAY_URL",
               "AI_GATEWAY_TOKEN",
               "EMAIL_ALLOWED_SENDERS",
-              "EMAIL_FORWARD_TO"
+              "EMAIL_FORWARD_TO",
+              "CF_TURN_KEY_ID",
+              "CF_TURN_API_TOKEN"
             ];
             const out = {};
             for (const k of keys) {

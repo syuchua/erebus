@@ -6,6 +6,8 @@ import {
   editTelegramMessage,
   formatTelegramElapsed,
   formatTelegramProgressCard,
+  markdownToTelegramHtml,
+  sendTelegramMessage,
   sendTelegramMessageWithId,
 } from "../src/telegram.ts";
 
@@ -69,4 +71,44 @@ test("sendTelegramMessageWithId, editTelegramMessage, and deleteTelegramMessage 
 
   assert.equal(await deleteTelegramMessage("tok", "12345", 777, { fetchImpl: fakeFetch }), true);
   assert.equal(calls[2].body.message_id, 777);
+});
+
+test("markdownToTelegramHtml converts headings, code blocks, inline code, bold, links, and quotes safely", () => {
+  const md = [
+    "### Summary & <Check>",
+    "This is **bold**, *italic*, ~~old~~, `a < b`, and [Erebus](https://erebus.yuchu.me).",
+    "> Quoted *line*",
+    "- Item one",
+    "```ts",
+    "const ok = x < 10 && y > 0;",
+    "```",
+  ].join("\n");
+  const html = markdownToTelegramHtml(md);
+  assert.match(html, /<b>Summary &amp; &lt;Check&gt;<\/b>/);
+  assert.match(html, /<b>bold<\/b>/);
+  assert.match(html, /<i>italic<\/i>/);
+  assert.match(html, /<s>old<\/s>/);
+  assert.match(html, /<code>a &lt; b<\/code>/);
+  assert.match(html, /<a href="https:\/\/erebus\.yuchu\.me">Erebus<\/a>/);
+  assert.match(html, /<blockquote>Quoted <i>line<\/i><\/blockquote>/);
+  assert.match(html, /• Item one/);
+  assert.match(html, /<pre><code class="language-ts">const ok = x &lt; 10 &amp;&amp; y &gt; 0;<\/code><\/pre>/);
+});
+
+test("sendTelegramMessage sends HTML parse_mode and falls back to plain text on HTTP 400", async () => {
+  const sent = [];
+  const fakeFetch = async (_url, init) => {
+    const body = JSON.parse(String(init.body || "{}"));
+    sent.push(body);
+    if (body.parse_mode === "HTML") return new Response("bad html", { status: 400 });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const ok = await sendTelegramMessage("tok", "123", "**Hello** world", { fetchImpl: fakeFetch });
+  assert.equal(ok, true);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].parse_mode, "HTML");
+  assert.equal(sent[0].text, "<b>Hello</b> world");
+  assert.equal(sent[1].parse_mode, undefined);
+  assert.equal(sent[1].text, "**Hello** world");
 });
