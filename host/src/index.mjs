@@ -243,6 +243,7 @@ async function createOfferForViewer(viewerId, { force = false } = {}) {
     }
   });
 
+  let loggedFirstInput = false;
   dc.onMessage.subscribe(async (raw) => {
     let msg;
     try {
@@ -251,6 +252,10 @@ async function createOfferForViewer(viewerId, { force = false } = {}) {
       return;
     }
     if (msg.type === "input") {
+      if (!loggedFirstInput) {
+        loggedFirstInput = true;
+        log(`[input] Receiving remote input from ${viewerId} (first=${msg.kind}, trusted=${inputCtrl.capabilities.trusted})`);
+      }
       inputCtrl.send(msg);
     } else if (msg.type === "set_profile" && typeof msg.profile === "string" && STREAM_PROFILES[msg.profile]) {
       log(`[rtc] Viewer ${viewerId} requested profile switch -> ${msg.profile}`);
