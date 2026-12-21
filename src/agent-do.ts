@@ -19,6 +19,7 @@ import { ALARM_HOOK_TEMPLATES, runSandboxedAlarmHook, type AlarmHookRunResult } 
 import {
   mintCloudflareTurnIceServers,
   parseRtcSignalMessage,
+  sanitizeRtcPlatform,
   sanitizeRtcRole,
   sanitizeRtcRoom,
   type RtcIceConfig,
@@ -122,7 +123,7 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
   {
     name: "schedule_create",
     description:
-      "Schedule a one-shot or recurring Durable Object alarm. Optionally attach a sandboxed QuickJS `hook_code` that runs BEFORE waking the LLM (0 tokens when returning `{ action: 'skip' }` or `{ action: 'notify', title, body }`; wakes LLM only on `{ action: 'llm', prompt }`). Hook receives `ctx` with `await ctx.fetch(url)`, `await ctx.fetchJson(url)`, `await ctx.sha256(str)`, `ctx.state.get/set(k,v)`, `ctx.log(...)`.",
+      "Schedule a one-shot or recurring Durable Object alarm. Optionally attach a sandboxed QuickJS `hook_code` that runs BEFORE waking the LLM (0 tokens when returning `{ action: 'skip', note }` or `{ action: 'notify', title, body }`; wakes LLM only on `{ action: 'llm', prompt }`). Hook API: `await ctx.fetch(url, init)` returns `{ ok, status, url, contentType, text }` where `res.text` is a plain STRING (NOT a function `res.text()`); `await ctx.fetchJson(url, init)` returns parsed JSON; `await ctx.sha256(str)`; synchronous `ctx.state.get(k)` / `ctx.state.set(k, v)`; `ctx.log(...)`.",
     parameters: {
       type: "object",
       properties: {
@@ -139,7 +140,8 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
   },
   {
     name: "schedule_update",
-    description: "Update an existing Durable Object alarm's prompt, interval, enabled flag, or QuickJS pre-LLM `hook_code` (pass empty string to clear hook).",
+    description:
+      "Update an existing Durable Object alarm's prompt, interval, enabled flag, or QuickJS pre-LLM `hook_code` (pass empty string to clear hook). Note: `await ctx.fetch(url)` returns `{ ok, status, text }` where `res.text` is a plain string (not a function), and `ctx.state.get/set` are synchronous.",
     parameters: {
       type: "object",
       properties: {
@@ -672,12 +674,14 @@ export class ErebusAgent extends DurableObject<Env> {
     const room = sanitizeRtcRoom(url.searchParams.get("room"));
     const role = sanitizeRtcRole(url.searchParams.get("role"));
     const label = (url.searchParams.get("label") || (role === "host" ? "Host Screen" : "Viewer")).trim().slice(0, 48);
+    const control = role === "host" && (url.searchParams.get("control") === "1" || url.searchParams.get("control") === "true");
+    const platform = sanitizeRtcPlatform(url.searchParams.get("platform"));
     const peerId = randomToken(role === "host" ? "host" : "view", 6);
 
     const existingPeers = this.getRtcRoomPeers(room);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    const meta: RtcPeerMeta = { kind: "rtc", room, peerId, role, label, joinedAt: Date.now() };
+    const meta: RtcPeerMeta = { kind: "rtc", room, peerId, role, label, control, platform, joinedAt: Date.now() };
     this.ctx.acceptWebSocket(server, ["rtc", `rtc:${room}`]);
     server.serializeAttachment(meta);
 
@@ -692,6 +696,8 @@ export class ErebusAgent extends DurableObject<Env> {
             peer_id: p.meta.peerId,
             role: p.meta.role,
             label: p.meta.label,
+            control: Boolean(p.meta.control),
+            platform: p.meta.platform || "browser",
             joined_at: p.meta.joinedAt,
           })),
           ts: Date.now(),
@@ -704,6 +710,8 @@ export class ErebusAgent extends DurableObject<Env> {
       peer_id: peerId,
       role,
       label,
+      control,
+      platform,
       room,
       ts: Date.now(),
     });
@@ -2083,14 +2091,30 @@ export class ErebusAgent extends DurableObject<Env> {
     );
   }
 
-  listRtcRooms(): Array<{ room: string; hosts: number; viewers: number }> {
-    const counts = new Map<string, { hosts: number; viewers: number }>();
+  listRtcRooms(): Array<{
+    room: string;
+    hosts: number;
+    viewers: number;
+    control_ready: boolean;
+    host_labels: string[];
+    platforms: string[];
+  }> {
+    const counts = new Map<
+      string,
+      { hosts: number; viewers: number; control_ready: boolean; host_labels: string[]; platforms: string[] }
+    >();
     for (const sock of this.ctx.getWebSockets("rtc")) {
       const meta = this.readRtcMeta(sock);
       if (!meta) continue;
-      const cur = counts.get(meta.room) || { hosts: 0, viewers: 0 };
-      if (meta.role === "host") cur.hosts += 1;
-      else cur.viewers += 1;
+      const cur = counts.get(meta.room) || { hosts: 0, viewers: 0, control_ready: false, host_labels: [], platforms: [] };
+      if (meta.role === "host") {
+        cur.hosts += 1;
+        if (meta.control) cur.control_ready = true;
+        if (meta.label && !cur.host_labels.includes(meta.label)) cur.host_labels.push(meta.label);
+        if (meta.platform && !cur.platforms.includes(meta.platform)) cur.platforms.push(meta.platform);
+      } else {
+        cur.viewers += 1;
+      }
       counts.set(meta.room, cur);
     }
     return Array.from(counts.entries()).map(([room, c]) => ({ room, ...c }));

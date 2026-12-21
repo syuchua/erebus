@@ -158,9 +158,23 @@ Telegram shares the exact same Durable Object session, SQLite memory vault, alar
 
 ---
 
-## 6. Optional WebRTC Screen Share & Cloudflare Free TURN (`/remote`)
+## 6. Optional WebRTC Remote Desktop, Mouse/Keyboard Control & Unattended Host (`/remote`)
 
-Open `https://<your-erebus-domain>/remote` (protected by Blackwall Gate) on your host machine to click **Share Screen (Host)**, then open `/remote` on your phone or laptop to click **Watch Room (Viewer)**.
+Open `https://<your-erebus-domain>/remote` (protected by Blackwall Gate) for low-latency P2P / TURN remote desktop & encrypted clipboard sync:
+
+- **Zero-install browser mode**: click **Share Screen (Host)** on your computer and **Watch Room (Viewer)** from your phone or laptop (supports live 720p/1080p/1440p/4K bitrate switching and pointer laser preview).
+- **24/7 Unattended Native Host + OS Mouse & Keyboard (`host/`)**: browsers cannot inject OS-level mouse/keyboard events or stay alive headless. Run the lightweight native Host daemon (`host/`, using FFmpeg hardware H.264 + `werift` pure-JS WebRTC + native macOS CoreGraphics / Windows Win32 / Linux `xdotool` input) with **0% idle CPU** when no Viewer is connected:
+
+```bash
+# Install host dependencies and start unattended Host (auto-reads .secrets if present)
+npm --prefix host install
+EREBUS_URL=https://<your-erebus-domain> EREBUS_TOKEN=<EREBUS_TOKEN> EREBUS_ROOM=desktop npm --prefix host start
+
+# Or install as a macOS background LaunchAgent (auto-starts on login)
+./host/install-launchd.sh --url https://<your-erebus-domain> --room desktop
+```
+
+In `/remote` Viewer, toggle **🖱 Control: ON** for mouse, drag, scroll, keyboard, mobile touch gestures (tap = click, long-press = right-click, 2-finger = scroll), quick hotkeys (`⌘Space`, `⌘C`, `⌘V`, `Alt+Tab`), Unicode/CJK text injection, and live Viewer→Host stream quality switching (`720p 1.2Mbps` for mobile 5G over TURN ↔ `1440p/4K` on LAN).
 
 Direct P2P works out of the box via STUN. To enable Cloudflare's **1,000 GB/month free TURN NAT relay** for strict firewalls/mobile networks, create a key in one command:
 

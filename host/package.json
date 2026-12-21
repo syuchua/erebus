@@ -1,0 +1,15 @@
+{
+  "name": "erebus-remote-host",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Unattended native WebRTC Host daemon for Erebus (/remote) — hardware-accelerated screen share + OS mouse/keyboard control over Cloudflare Free TURN.",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "build:macos-input": "mkdir -p bin && swiftc -O input/macos-input.swift -o bin/erebus-input-macos"
+  },
+  "dependencies": {
+    "werift": "^0.22.2",
+    "ws": "^8.18.3"
+  }
+}

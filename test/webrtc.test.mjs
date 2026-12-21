@@ -1,18 +1,95 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  mapVideoClientPoint,
   mintCloudflareTurnIceServers,
+  parseRtcControlMessage,
   parseRtcSignalMessage,
+  sanitizeRtcPlatform,
   sanitizeRtcRole,
   sanitizeRtcRoom,
 } from "../src/webrtc.ts";
 
-test("sanitizeRtcRoom and sanitizeRtcRole enforce safe slugs and roles", () => {
+test("sanitizeRtcRoom, sanitizeRtcRole, and sanitizeRtcPlatform enforce safe identifiers", () => {
   assert.equal(sanitizeRtcRoom("Mac-Mini_01"), "mac-mini_01");
   assert.equal(sanitizeRtcRoom("!!!"), "desktop");
   assert.equal(sanitizeRtcRole("host"), "host");
   assert.equal(sanitizeRtcRole("viewer"), "viewer");
   assert.equal(sanitizeRtcRole("other"), "viewer");
+  assert.equal(sanitizeRtcPlatform("macOS!"), "macos");
+  assert.equal(sanitizeRtcPlatform(""), "browser");
+});
+
+test("mapVideoClientPoint accounts for object-fit contain letterboxing and pillarboxing", () => {
+  // 16:9 video (1920x1080) inside a square 400x400 container -> letterboxed vertically: contentY=87.5, contentH=225
+  const center = mapVideoClientPoint({
+    clientX: 200,
+    clientY: 200,
+    rectLeft: 0,
+    rectTop: 0,
+    rectWidth: 400,
+    rectHeight: 400,
+    videoWidth: 1920,
+    videoHeight: 1080,
+  });
+  assert.equal(center.inside, true);
+  assert.equal(center.x, 0.5);
+  assert.equal(center.y, 0.5);
+
+  const inTopLetterbox = mapVideoClientPoint({
+    clientX: 200,
+    clientY: 20,
+    rectLeft: 0,
+    rectTop: 0,
+    rectWidth: 400,
+    rectHeight: 400,
+    videoWidth: 1920,
+    videoHeight: 1080,
+  });
+  assert.equal(inTopLetterbox.inside, false);
+  assert.equal(inTopLetterbox.y, 0);
+});
+
+test("parseRtcControlMessage validates remote input, profile switch, caps, and clipboard payloads", () => {
+  assert.deepEqual(parseRtcControlMessage('{"type":"input","kind":"move","x":1.5,"y":-0.2}'), {
+    type: "input",
+    kind: "move",
+    x: 1,
+    y: 0,
+  });
+  assert.deepEqual(parseRtcControlMessage('{"type":"input","kind":"click","x":0.25,"y":0.75,"button":"right"}'), {
+    type: "input",
+    kind: "click",
+    x: 0.25,
+    y: 0.75,
+    button: "right",
+  });
+  assert.deepEqual(parseRtcControlMessage('{"type":"input","kind":"hotkey","keys":["Meta","c"]}'), {
+    type: "input",
+    kind: "hotkey",
+    keys: ["Meta", "c"],
+  });
+  assert.deepEqual(parseRtcControlMessage('{"type":"input","kind":"text","text":"你好 Erebus"}'), {
+    type: "input",
+    kind: "text",
+    text: "你好 Erebus",
+  });
+  assert.deepEqual(parseRtcControlMessage('{"type":"set_profile","profile":"turn-720p"}'), {
+    type: "set_profile",
+    profile: "turn-720p",
+  });
+  assert.deepEqual(
+    parseRtcControlMessage('{"type":"host_caps","control":true,"platform":"macOS","screen":{"width":3840,"height":2160},"profile":"balanced-1080p"}'),
+    {
+      type: "host_caps",
+      control: true,
+      platform: "macos",
+      screen: { width: 3840, height: 2160 },
+      profile: "balanced-1080p",
+    },
+  );
+  assert.equal(parseRtcControlMessage('{"type":"input","kind":"exec"}'), null);
+  assert.equal(parseRtcControlMessage("bad"), null);
 });
 
 test("mintCloudflareTurnIceServers falls back to STUN when unconfigured and mints TURN when configured", async () => {

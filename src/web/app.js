@@ -852,6 +852,112 @@ let rtcLocalStream = null;
 let rtcIceConfig = { mode: "stun-only", iceServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }] };
 const rtcPeers = new Map(); // peerId -> { pc, dc, lastBytes, lastTs }
 let rtcStatsTimer = null;
+let rtcControlEnabled = false;
+let rtcHostCaps = { control: false, platform: "browser", profiles: [] };
+let rtcLastMoveAt = 0;
+let rtcLaserHideTimer = null;
+
+function sendRtcData(payload) {
+  const encoded = JSON.stringify(payload);
+  let sent = 0;
+  for (const entry of rtcPeers.values()) {
+    if (entry.dc && entry.dc.readyState === "open") {
+      try {
+        entry.dc.send(encoded);
+        sent += 1;
+      } catch {}
+    }
+  }
+  return sent;
+}
+
+function mapVideoClientPoint(videoEl, clientX, clientY) {
+  const rect = videoEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0, inside: false, contentX: 0, contentY: 0, contentW: 0, contentH: 0 };
+  const vw = videoEl.videoWidth || 0;
+  const vh = videoEl.videoHeight || 0;
+  let contentX = rect.left;
+  let contentY = rect.top;
+  let contentW = rect.width;
+  let contentH = rect.height;
+  if (vw > 0 && vh > 0) {
+    const boxRatio = rect.width / rect.height;
+    const vidRatio = vw / vh;
+    if (vidRatio > boxRatio) {
+      contentW = rect.width;
+      contentH = rect.width / vidRatio;
+      contentY = rect.top + (rect.height - contentH) / 2;
+    } else {
+      contentH = rect.height;
+      contentW = rect.height * vidRatio;
+      contentX = rect.left + (rect.width - contentW) / 2;
+    }
+  }
+  const rawX = (clientX - contentX) / contentW;
+  const rawY = (clientY - contentY) / contentH;
+  const inside = rawX >= 0 && rawX <= 1 && rawY >= 0 && rawY <= 1;
+  const x = Math.min(1, Math.max(0, Number(rawX.toFixed(5))));
+  const y = Math.min(1, Math.max(0, Number(rawY.toFixed(5))));
+  return { x, y, inside, contentX, contentY, contentW, contentH };
+}
+
+function showRemoteCursorFeedback(normX, normY, ripple = false) {
+  const layer = $("rtcCursorLayer");
+  const dot = $("rtcCursorDot");
+  const vid = $("rtcVideo");
+  if (!layer || !dot || !vid) return;
+  const stageRect = layer.getBoundingClientRect();
+  const mapped = mapVideoClientPoint(vid, stageRect.left, stageRect.top);
+  const px = (mapped.contentX - stageRect.left) + normX * mapped.contentW;
+  const py = (mapped.contentY - stageRect.top) + normY * mapped.contentH;
+  layer.hidden = false;
+  dot.style.left = `${px}px`;
+  dot.style.top = `${py}px`;
+  dot.classList.add("visible");
+  clearTimeout(rtcLaserHideTimer);
+  rtcLaserHideTimer = setTimeout(() => dot.classList.remove("visible"), 2200);
+  if (ripple) {
+    const r = document.createElement("span");
+    r.className = "remote-click-ripple";
+    r.style.left = `${px}px`;
+    r.style.top = `${py}px`;
+    layer.appendChild(r);
+    setTimeout(() => r.remove(), 480);
+  }
+}
+
+function setRtcControlEnabled(on) {
+  rtcControlEnabled = Boolean(on) && rtcRole === "viewer";
+  const btn = $("rtcControlBtn");
+  const stage = $("rtcStage");
+  const vid = $("rtcVideo");
+  const bar = $("rtcControlBar");
+  if (btn) {
+    btn.classList.toggle("active-ctrl", rtcControlEnabled);
+    btn.textContent = rtcControlEnabled ? "🖱 Control: ON" : "🖱 Control: OFF";
+  }
+  if (stage) {
+    stage.classList.toggle("control-active", rtcControlEnabled);
+    if (rtcControlEnabled) stage.focus();
+  }
+  if (vid) {
+    vid.controls = !rtcControlEnabled;
+  }
+  if (bar) {
+    bar.hidden = !rtcControlEnabled;
+  }
+}
+
+function updateRtcHostCapsUi() {
+  const badge = $("rtcHostCapBadge");
+  if (!badge) return;
+  if (rtcHostCaps.control) {
+    const dim = rtcHostCaps.screen ? ` · ${rtcHostCaps.screen.width}×${rtcHostCaps.screen.height}` : "";
+    badge.textContent = `· OS CTRL READY (${rtcHostCaps.platform}${dim})`;
+  } else {
+    badge.textContent = `· PREVIEW POINTER ONLY (${rtcHostCaps.platform || "browser"} host)`;
+  }
+}
 
 function appendRtcClipLog(fromLabel, text) {
   const box = $("rtcClipLog");
@@ -883,21 +989,39 @@ function updateRtcUiState(connected) {
   if ($("rtcHostBtn")) $("rtcHostBtn").disabled = connected;
   if ($("rtcViewBtn")) $("rtcViewBtn").disabled = connected;
   if ($("rtcLeaveBtn")) $("rtcLeaveBtn").hidden = !connected;
+  if ($("rtcControlBtn")) $("rtcControlBtn").hidden = !(connected && rtcRole === "viewer");
+  if ($("rtcFullscreenBtn")) $("rtcFullscreenBtn").hidden = !connected;
   if ($("rtcRoomInput")) $("rtcRoomInput").disabled = connected;
   if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
   if (!connected) {
+    setRtcControlEnabled(false);
+    rtcHostCaps = { control: false, platform: "browser", profiles: [] };
+    updateRtcHostCapsUi();
+    if ($("rtcCursorLayer")) $("rtcCursorLayer").hidden = true;
     if ($("rtcStatPath")) $("rtcStatPath").textContent = "—";
     if ($("rtcStatRtt")) $("rtcStatRtt").textContent = "—";
     if ($("rtcStatRate")) $("rtcStatRate").textContent = "—";
     if ($("rtcDcStatus")) $("rtcDcStatus").textContent = "DataChannel: idle";
     if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = false;
-    if ($("rtcVideo")) $("rtcVideo").srcObject = null;
+    if ($("rtcVideo")) {
+      $("rtcVideo").srcObject = null;
+      $("rtcVideo").controls = true;
+    }
   }
 }
 
 async function refreshRtcRooms() {
   const strip = $("rtcRoomsStrip");
   if (!strip) return;
+  if ($("rtcDaemonSnippet")) {
+    const room = ($("rtcRoomInput")?.value || "desktop").trim() || "desktop";
+    $("rtcDaemonSnippet").textContent =
+      `# 1. Install dependencies & run unattended Host (auto-reads .secrets if present)\n` +
+      `npm --prefix host install\n` +
+      `EREBUS_URL=${location.origin} EREBUS_TOKEN=<YOUR_TOKEN> EREBUS_ROOM=${room} npm --prefix host start\n\n` +
+      `# 2. Install as macOS background LaunchAgent (starts automatically on login)\n` +
+      `./host/install-launchd.sh --url ${location.origin} --room ${room}`;
+  }
   try {
     const [roomsData, iceData] = await Promise.all([apiJson("/api/rtc/rooms"), apiJson("/api/rtc/ice")]);
     rtcIceConfig = iceData;
@@ -910,7 +1034,7 @@ async function refreshRtcRooms() {
     if (rooms.length === 0) {
       const pill = document.createElement("span");
       pill.className = "cap-pill";
-      pill.textContent = "No active rooms — enter a room slug and start Host or Viewer";
+      pill.textContent = "No active rooms — start an unattended Host daemon or click Share Screen / Watch Room";
       strip.appendChild(pill);
       return;
     }
@@ -919,7 +1043,9 @@ async function refreshRtcRooms() {
       pill.type = "button";
       pill.className = "cap-pill on";
       pill.style.cursor = "pointer";
-      pill.textContent = `● ${r.room} (${r.hosts} host · ${r.viewers} viewer)`;
+      const labelStr = r.host_labels?.length ? ` · ${r.host_labels.join(",")}` : "";
+      const ctrlStr = r.control_ready ? " · 🖱 CTRL" : "";
+      pill.textContent = `● ${r.room}${labelStr} (${r.hosts} host · ${r.viewers} viewer${ctrlStr})`;
       pill.addEventListener("click", () => {
         if ($("rtcRoomInput") && !rtcWs) $("rtcRoomInput").value = r.room;
       });
@@ -941,6 +1067,19 @@ function wireRtcDataChannel(peerId, dc) {
   if (entry) entry.dc = dc;
   dc.onopen = () => {
     if ($("rtcDcStatus")) $("rtcDcStatus").textContent = `DataChannel: open (${rtcPeers.size} peer)`;
+    if (rtcRole === "host") {
+      try {
+        dc.send(
+          JSON.stringify({
+            type: "host_caps",
+            control: false,
+            platform: "browser",
+            profile: $("rtcQualitySelect")?.value || "balanced-1080p",
+            profiles: Object.keys(RTC_PROFILES),
+          }),
+        );
+      } catch {}
+    }
   };
   dc.onclose = () => {
     if ($("rtcDcStatus")) $("rtcDcStatus").textContent = "DataChannel: closed";
@@ -951,6 +1090,28 @@ function wireRtcDataChannel(peerId, dc) {
       if (data.type === "clipboard" && typeof data.text === "string") {
         appendRtcClipLog(data.from || peerId, data.text);
         toast("Received P2P clipboard text");
+      } else if (data.type === "host_caps") {
+        rtcHostCaps = {
+          control: Boolean(data.control),
+          platform: data.platform || "browser",
+          screen: data.screen || null,
+          profile: data.profile || "",
+          profiles: Array.isArray(data.profiles) ? data.profiles : [],
+        };
+        if (data.profile && $("rtcQualitySelect") && RTC_PROFILES[data.profile]) {
+          $("rtcQualitySelect").value = data.profile;
+        }
+        updateRtcHostCapsUi();
+        if (rtcHostCaps.control && rtcRole === "viewer") {
+          toast(`Connected to ${rtcHostCaps.platform} Host — OS mouse & keyboard ready`);
+        }
+      } else if (data.type === "set_profile" && rtcRole === "host" && typeof data.profile === "string" && RTC_PROFILES[data.profile]) {
+        if ($("rtcQualitySelect")) $("rtcQualitySelect").value = data.profile;
+        void applyRtcProfileLive();
+      } else if (data.type === "input" && rtcRole === "host") {
+        if (typeof data.x === "number" && typeof data.y === "number") {
+          showRemoteCursorFeedback(data.x, data.y, data.kind === "mousedown" || data.kind === "click" || data.kind === "dblclick");
+        }
       }
     } catch {}
   };
@@ -989,6 +1150,14 @@ async function applyRtcVideoQuality(pc, profile) {
 }
 
 async function applyRtcProfileLive() {
+  const profileKey = $("rtcQualitySelect")?.value || "balanced-1080p";
+  if (rtcRole === "viewer") {
+    const sent = sendRtcData({ type: "set_profile", profile: profileKey });
+    if (sent > 0) {
+      toast(`Requested Host profile: ${$("rtcQualitySelect")?.selectedOptions?.[0]?.textContent || profileKey}`);
+    }
+    return;
+  }
   if (rtcRole !== "host" || !rtcLocalStream) return;
   const profile = getSelectedRtcProfile();
   const vTrack = rtcLocalStream.getVideoTracks()[0];
@@ -2624,26 +2793,238 @@ function wireEvents() {
     }
   });
 
-  // Remote WebRTC Screen Share (`/remote`)
+  // Remote WebRTC Screen Share & Remote Control (`/remote`)
   $("rtcQualitySelect")?.addEventListener("change", () => void applyRtcProfileLive());
   $("rtcHostBtn")?.addEventListener("click", () => void joinRtcRoom("host"));
   $("rtcViewBtn")?.addEventListener("click", () => void joinRtcRoom("viewer"));
+  $("rtcControlBtn")?.addEventListener("click", () => {
+    setRtcControlEnabled(!rtcControlEnabled);
+    toast(rtcControlEnabled ? "Remote mouse & keyboard control ON" : "Remote control OFF");
+  });
+  $("rtcFullscreenBtn")?.addEventListener("click", () => {
+    const stage = $("rtcStage");
+    if (!stage) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void stage.requestFullscreen?.().catch(() => {});
+    }
+  });
   $("rtcLeaveBtn")?.addEventListener("click", () => {
     disconnectRtc();
     toast("Disconnected from room");
     void refreshRtcRooms();
   });
   $("rtcRefreshRoomsBtn")?.addEventListener("click", () => void refreshRtcRooms());
+
+  // Viewer -> Host pointer, touch, wheel & keyboard capture on `#rtcStage`
+  const rtcStage = $("rtcStage");
+  const rtcVideo = $("rtcVideo");
+  const mapBtn = (b) => (b === 2 ? "right" : b === 1 ? "middle" : "left");
+
+  if (rtcStage && rtcVideo) {
+    rtcStage.addEventListener("contextmenu", (e) => {
+      if (rtcControlEnabled) e.preventDefault();
+    });
+    rtcStage.addEventListener("pointermove", (e) => {
+      if (!rtcControlEnabled || e.pointerType === "touch") return;
+      const now = performance.now();
+      if (now - rtcLastMoveAt < 16) return;
+      rtcLastMoveAt = now;
+      const p = mapVideoClientPoint(rtcVideo, e.clientX, e.clientY);
+      if (p.inside) sendRtcData({ type: "input", kind: "move", x: p.x, y: p.y });
+    });
+    rtcStage.addEventListener("pointerdown", (e) => {
+      if (!rtcControlEnabled || e.pointerType === "touch") return;
+      e.preventDefault();
+      rtcStage.focus();
+      const p = mapVideoClientPoint(rtcVideo, e.clientX, e.clientY);
+      if (!p.inside) return;
+      sendRtcData({ type: "input", kind: "mousedown", x: p.x, y: p.y, button: mapBtn(e.button) });
+      showRemoteCursorFeedback(p.x, p.y, true);
+    });
+    rtcStage.addEventListener("pointerup", (e) => {
+      if (!rtcControlEnabled || e.pointerType === "touch") return;
+      e.preventDefault();
+      const p = mapVideoClientPoint(rtcVideo, e.clientX, e.clientY);
+      sendRtcData({ type: "input", kind: "mouseup", x: p.x, y: p.y, button: mapBtn(e.button) });
+    });
+    rtcStage.addEventListener(
+      "wheel",
+      (e) => {
+        if (!rtcControlEnabled) return;
+        e.preventDefault();
+        const p = mapVideoClientPoint(rtcVideo, e.clientX, e.clientY);
+        sendRtcData({
+          type: "input",
+          kind: "wheel",
+          x: p.x,
+          y: p.y,
+          dx: Math.round(e.deltaX),
+          dy: Math.round(e.deltaY),
+        });
+      },
+      { passive: false },
+    );
+
+    // Touch gestures for mobile: tap = left click, long-press = right click, drag = move, 2-finger = scroll
+    let touchTimer = null;
+    let touchStartPos = null;
+    let touchMoved = false;
+    let touchRightFired = false;
+    let twoFingerLastY = null;
+
+    rtcStage.addEventListener(
+      "touchstart",
+      (e) => {
+        if (!rtcControlEnabled) return;
+        e.preventDefault();
+        clearTimeout(touchTimer);
+        if (e.touches.length === 2) {
+          twoFingerLastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          return;
+        }
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          const p = mapVideoClientPoint(rtcVideo, t.clientX, t.clientY);
+          touchStartPos = { clientX: t.clientX, clientY: t.clientY, x: p.x, y: p.y, inside: p.inside };
+          touchMoved = false;
+          touchRightFired = false;
+          if (p.inside) {
+            sendRtcData({ type: "input", kind: "move", x: p.x, y: p.y });
+            touchTimer = setTimeout(() => {
+              if (!touchMoved && touchStartPos?.inside) {
+                touchRightFired = true;
+                sendRtcData({ type: "input", kind: "click", x: touchStartPos.x, y: touchStartPos.y, button: "right" });
+                showRemoteCursorFeedback(touchStartPos.x, touchStartPos.y, true);
+              }
+            }, 450);
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    rtcStage.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!rtcControlEnabled) return;
+        e.preventDefault();
+        if (e.touches.length === 2 && twoFingerLastY !== null) {
+          const curY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          const dy = Math.round((twoFingerLastY - curY) * 3);
+          twoFingerLastY = curY;
+          if (Math.abs(dy) >= 2) {
+            const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+            const p = mapVideoClientPoint(rtcVideo, cx, curY);
+            sendRtcData({ type: "input", kind: "wheel", x: p.x, y: p.y, dx: 0, dy });
+          }
+          return;
+        }
+        if (e.touches.length === 1 && touchStartPos) {
+          const t = e.touches[0];
+          if (Math.hypot(t.clientX - touchStartPos.clientX, t.clientY - touchStartPos.clientY) > 10) {
+            touchMoved = true;
+            clearTimeout(touchTimer);
+          }
+          const now = performance.now();
+          if (now - rtcLastMoveAt >= 20) {
+            rtcLastMoveAt = now;
+            const p = mapVideoClientPoint(rtcVideo, t.clientX, t.clientY);
+            if (p.inside) sendRtcData({ type: "input", kind: "move", x: p.x, y: p.y });
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    rtcStage.addEventListener(
+      "touchend",
+      (e) => {
+        if (!rtcControlEnabled) return;
+        e.preventDefault();
+        clearTimeout(touchTimer);
+        if (e.touches.length < 2) twoFingerLastY = null;
+        if (touchStartPos && !touchMoved && !touchRightFired && touchStartPos.inside) {
+          sendRtcData({ type: "input", kind: "click", x: touchStartPos.x, y: touchStartPos.y, button: "left" });
+          showRemoteCursorFeedback(touchStartPos.x, touchStartPos.y, true);
+        }
+        touchStartPos = null;
+      },
+      { passive: false },
+    );
+
+    rtcStage.addEventListener("keydown", (e) => {
+      if (!rtcControlEnabled) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") return; // keep Erebus ⌘K palette
+      e.preventDefault();
+      e.stopPropagation();
+      sendRtcData({
+        type: "input",
+        kind: "keydown",
+        key: e.key,
+        code: e.code,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+        meta: e.metaKey,
+      });
+    });
+
+    rtcStage.addEventListener("keyup", (e) => {
+      if (!rtcControlEnabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendRtcData({
+        type: "input",
+        kind: "keyup",
+        key: e.key,
+        code: e.code,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+        meta: e.metaKey,
+      });
+    });
+  }
+
+  // Mobile / quick remote hotkeys & IME text injector
+  $("rtcHotkeyRow")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-hotkey]");
+    if (!btn) return;
+    const keys = btn.dataset.hotkey.split("+").filter(Boolean);
+    const sent = sendRtcData({ type: "input", kind: "hotkey", keys });
+    if (sent === 0) toast("No open DataChannel peer yet");
+  });
+  $("rtcPullClipBtn")?.addEventListener("click", () => {
+    const sent = sendRtcData({ type: "clipboard_pull" });
+    if (sent > 0) toast("Requested Host clipboard");
+    else toast("No open DataChannel peer yet");
+  });
+  const sendRemoteText = () => {
+    const input = $("rtcTypeInput");
+    const text = input?.value || "";
+    if (!text) return;
+    const sent = sendRtcData({ type: "input", kind: "text", text });
+    if (sent > 0) {
+      input.value = "";
+      toast(`Typed ${text.length} char(s) onto Host`);
+    } else {
+      toast("No open DataChannel peer yet");
+    }
+  };
+  $("rtcTypeSendBtn")?.addEventListener("click", sendRemoteText);
+  $("rtcTypeInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendRemoteText();
+    }
+  });
+
   $("rtcClipSendBtn")?.addEventListener("click", () => {
     const text = $("rtcClipInput")?.value.trim() || "";
     if (!text) return;
-    let sent = 0;
-    for (const entry of rtcPeers.values()) {
-      if (entry.dc && entry.dc.readyState === "open") {
-        entry.dc.send(JSON.stringify({ type: "clipboard", from: rtcRole || "peer", text }));
-        sent += 1;
-      }
-    }
+    const sent = sendRtcData({ type: "clipboard", from: rtcRole || "peer", text });
     if (sent > 0) {
       appendRtcClipLog(`You (${rtcRole || "local"})`, text);
       $("rtcClipInput").value = "";

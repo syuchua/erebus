@@ -569,6 +569,8 @@
           <div class="remote-btns">
             <button type="button" class="btn-primary" id="rtcHostBtn">🖥 Share Screen (Host)</button>
             <button type="button" class="btn-subtle primary" id="rtcViewBtn">👁 Watch Room (Viewer)</button>
+            <button type="button" class="btn-subtle" id="rtcControlBtn" hidden title="Forward mouse, touch & keyboard events over WebRTC DataChannel">🖱 Control: OFF</button>
+            <button type="button" class="btn-subtle" id="rtcFullscreenBtn" hidden>⛶ Fullscreen</button>
             <button type="button" class="btn-subtle danger" id="rtcLeaveBtn" hidden>✕ Disconnect</button>
             <button type="button" class="btn-subtle" id="rtcRefreshRoomsBtn">↻ Rooms</button>
           </div>
@@ -576,11 +578,37 @@
         <div class="cap-strip" id="rtcRoomsStrip"></div>
       </div>
 
-      <div class="remote-stage">
+      <div class="remote-stage" id="rtcStage" tabindex="0">
         <video id="rtcVideo" autoplay playsinline controls muted></video>
+        <div class="remote-cursor-layer" id="rtcCursorLayer" hidden>
+          <span class="remote-cursor-dot" id="rtcCursorDot"></span>
+        </div>
         <div class="remote-placeholder" id="rtcPlaceholder">
           <div class="mono-label">NO ACTIVE STREAM</div>
-          <p>Open <code>/remote</code> on your home computer and click <strong>Share Screen (Host)</strong>, then open <code>/remote</code> on your phone or laptop and click <strong>Watch Room (Viewer)</strong>.</p>
+          <p>Run the unattended native daemon (<code>host/</code>) for 24/7 OS mouse &amp; keyboard control, or click <strong>Share Screen (Host)</strong> in a browser tab, then click <strong>Watch Room (Viewer)</strong> from any device.</p>
+        </div>
+      </div>
+
+      <div class="subcard remote-control-bar" id="rtcControlBar" hidden>
+        <div class="subcard-head">
+          <h2>Remote Input Deck <span class="mono-dim" id="rtcHostCapBadge"></span></h2>
+          <span class="mono-dim">Tap = Click · Long-press = Right-Click · 2-Finger = Scroll</span>
+        </div>
+        <div class="remote-hotkey-row" id="rtcHotkeyRow">
+          <button type="button" class="btn-subtle" data-hotkey="Escape">Esc</button>
+          <button type="button" class="btn-subtle" data-hotkey="Tab">Tab</button>
+          <button type="button" class="btn-subtle" data-hotkey="Meta+Space">⌘Space</button>
+          <button type="button" class="btn-subtle" data-hotkey="Meta+c">⌘C</button>
+          <button type="button" class="btn-subtle" data-hotkey="Meta+v">⌘V</button>
+          <button type="button" class="btn-subtle" data-hotkey="Meta+Tab">⌘Tab</button>
+          <button type="button" class="btn-subtle" data-hotkey="Alt+Tab">Alt+Tab</button>
+          <button type="button" class="btn-subtle" data-hotkey="Backspace">⌫</button>
+          <button type="button" class="btn-subtle" data-hotkey="Enter">↵</button>
+          <button type="button" class="btn-subtle" id="rtcPullClipBtn">📋 Pull Host Clipboard</button>
+        </div>
+        <div class="row-3">
+          <input id="rtcTypeInput" class="span-2" type="text" placeholder="Type Unicode / Chinese text on mobile and inject directly onto Host…" />
+          <button type="button" class="btn-subtle primary" id="rtcTypeSendBtn">Type → Host</button>
         </div>
       </div>
 
@@ -602,6 +630,15 @@
         </div>
         <div class="item-list compact" id="rtcClipLog"></div>
       </div>
+
+      <details class="subcard remote-daemon-guide">
+        <summary class="subcard-head" style="cursor:pointer;">
+          <h2>Unattended Native Host Daemon (24/7 Always-On · OS Mouse &amp; Keyboard)</h2>
+          <span class="mono-dim">macOS · Windows · Linux</span>
+        </summary>
+        <p class="pane-sub" style="margin-top:8px;">Browsers cannot inject OS-level mouse/keyboard events or stay alive headless. Run Erebus's zero-idle-CPU native WebRTC Host daemon on your home machine (FFmpeg hardware H.264 + native CoreGraphics/Win32/xdotool input):</p>
+        <pre class="code-snippet" id="rtcDaemonSnippet"></pre>
+      </details>
     </div>
   </main>
 

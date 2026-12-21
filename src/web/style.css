@@ -879,6 +879,23 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: center;
+  outline: none;
+}
+
+.remote-stage.control-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-border);
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.remote-stage:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  aspect-ratio: auto;
+  border: none;
+  border-radius: 0;
 }
 
 .remote-stage video {
@@ -886,6 +903,65 @@ kbd {
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+
+.remote-cursor-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.remote-cursor-dot {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid #fff;
+  box-shadow: 0 0 12px var(--accent);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.remote-cursor-dot.visible {
+  opacity: 0.92;
+}
+
+.remote-click-ripple {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-radius: 50%;
+  border: 2px solid var(--accent-text);
+  animation: rtcRipple 0.45s ease-out forwards;
+  pointer-events: none;
+}
+
+@keyframes rtcRipple {
+  from { transform: scale(0.35); opacity: 0.95; }
+  to { transform: scale(1.6); opacity: 0; }
+}
+
+.remote-hotkey-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.remote-daemon-guide summary {
+  list-style: none;
+}
+.remote-daemon-guide summary::-webkit-details-marker {
+  display: none;
+}
+
+.btn-subtle.active-ctrl {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .remote-placeholder {
