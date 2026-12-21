@@ -49,7 +49,15 @@ export type RtcInputEvent =
 export type RtcControlMessage =
   | { type: "clipboard"; text: string; from?: string }
   | { type: "clipboard_pull" }
-  | { type: "host_caps"; control: boolean; platform: string; screen?: { width: number; height: number }; profile?: string; profiles?: string[] }
+  | {
+      type: "host_caps";
+      control: boolean;
+      trusted?: boolean;
+      platform: string;
+      screen?: { width: number; height: number };
+      profile?: string;
+      profiles?: string[];
+    }
   | { type: "set_profile"; profile: string }
   | ({ type: "input" } & RtcInputEvent);
 
@@ -160,6 +168,7 @@ export function parseRtcControlMessage(raw: string): RtcControlMessage | null {
     return {
       type: "host_caps",
       control: Boolean(obj.control),
+      ...(typeof obj.trusted === "boolean" ? { trusted: obj.trusted } : {}),
       platform: sanitizeRtcPlatform(typeof obj.platform === "string" ? obj.platform : "browser"),
       ...(sw > 0 && sh > 0 ? { screen: { width: Math.round(sw), height: Math.round(sh) } } : {}),
       ...(typeof obj.profile === "string" && obj.profile.trim() ? { profile: obj.profile.trim().slice(0, 32) } : {}),

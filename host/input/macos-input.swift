@@ -122,7 +122,14 @@ func postHotkey(_ keys: [String]) {
     }
 }
 
-let trusted = AXIsProcessTrusted()
+let shouldPrompt = CommandLine.arguments.contains("--prompt")
+let trusted: Bool
+if shouldPrompt {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    trusted = AXIsProcessTrustedWithOptions(opts)
+} else {
+    trusted = AXIsProcessTrusted()
+}
 let b = screenBounds()
 let ready: [String: Any] = [
     "type": "ready",
@@ -135,6 +142,9 @@ if let data = try? JSONSerialization.data(withJSONObject: ready),
    let line = String(data: data, encoding: .utf8) {
     print(line)
     fflush(stdout)
+}
+if shouldPrompt {
+    exit(0)
 }
 
 var pressedButton: String? = nil

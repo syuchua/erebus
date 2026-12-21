@@ -845,15 +845,19 @@ async function refreshAlarms() {
 // ---------------------------------------------------------------------------
 
 let rtcWs = null;
+let rtcWsPingTimer = null;
+let rtcWsReconnectTimer = null;
+let rtcManualDisconnect = false;
 let rtcRole = null;
 let rtcRoom = "desktop";
 let rtcSelfPeerId = "";
 let rtcLocalStream = null;
 let rtcIceConfig = { mode: "stun-only", iceServers: [{ urls: ["stun:stun.cloudflare.com:3478"] }] };
 const rtcPeers = new Map(); // peerId -> { pc, dc, lastBytes, lastTs }
+const rtcHostOffersInFlight = new Map(); // peerId -> ts
 let rtcStatsTimer = null;
 let rtcControlEnabled = false;
-let rtcHostCaps = { control: false, platform: "browser", profiles: [] };
+let rtcHostCaps = { control: false, trusted: true, platform: "browser", profiles: [] };
 let rtcLastMoveAt = 0;
 let rtcLaserHideTimer = null;
 
@@ -951,7 +955,9 @@ function setRtcControlEnabled(on) {
 function updateRtcHostCapsUi() {
   const badge = $("rtcHostCapBadge");
   if (!badge) return;
-  if (rtcHostCaps.control) {
+  if (rtcHostCaps.control && rtcHostCaps.trusted === false) {
+    badge.textContent = `· ⚠️ ${rtcHostCaps.platform} Host needs Accessibility permission`;
+  } else if (rtcHostCaps.control) {
     const dim = rtcHostCaps.screen ? ` · ${rtcHostCaps.screen.width}×${rtcHostCaps.screen.height}` : "";
     badge.textContent = `· OS CTRL READY (${rtcHostCaps.platform}${dim})`;
   } else {
@@ -1093,6 +1099,7 @@ function wireRtcDataChannel(peerId, dc) {
       } else if (data.type === "host_caps") {
         rtcHostCaps = {
           control: Boolean(data.control),
+          trusted: data.trusted !== false,
           platform: data.platform || "browser",
           screen: data.screen || null,
           profile: data.profile || "",
@@ -1103,7 +1110,12 @@ function wireRtcDataChannel(peerId, dc) {
         }
         updateRtcHostCapsUi();
         if (rtcHostCaps.control && rtcRole === "viewer") {
-          toast(`Connected to ${rtcHostCaps.platform} Host — OS mouse & keyboard ready`);
+          setRtcControlEnabled(true);
+          if (rtcHostCaps.trusted === false) {
+            toast(`Host (${rtcHostCaps.platform}) needs Accessibility permission for mouse/keyboard`);
+          } else {
+            toast(`Connected to ${rtcHostCaps.platform} Host — remote control ON`);
+          }
         }
       } else if (data.type === "set_profile" && rtcRole === "host" && typeof data.profile === "string" && RTC_PROFILES[data.profile]) {
         if ($("rtcQualitySelect")) $("rtcQualitySelect").value = data.profile;
@@ -1204,11 +1216,17 @@ function createRtcPeerConnection(peerId, isInitiator) {
 
   pc.ontrack = (ev) => {
     const vid = $("rtcVideo");
-    if (vid && ev.streams && ev.streams[0]) {
-      vid.srcObject = ev.streams[0];
-      vid.muted = false;
-      if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = true;
-    }
+    if (!vid || !ev.track) return;
+    // Native WebRTC hosts (e.g. werift) may send a track without an explicit MediaStream in ev.streams.
+    const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+    vid.srcObject = stream;
+    // Keep muted on video-only streams so mobile Safari / Chrome never block autoplay.
+    vid.muted = stream.getAudioTracks().length === 0;
+    void vid.play().catch(() => {
+      vid.muted = true;
+      void vid.play().catch(() => {});
+    });
+    if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = true;
   };
 
   pc.onconnectionstatechange = () => {
@@ -1270,8 +1288,125 @@ function startRtcStatsLoop() {
   }, 2000);
 }
 
+function openRtcSignalingSocket() {
+  clearInterval(rtcWsPingTimer);
+  clearTimeout(rtcWsReconnectTimer);
+  if (rtcWs) {
+    try {
+      rtcWs.onclose = null;
+      rtcWs.close();
+    } catch {}
+    rtcWs = null;
+  }
+  if (!rtcRole || rtcManualDisconnect) return;
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${proto}//${location.host}/api/rtc/ws?agent=${encodeURIComponent(activeAgentId)}&room=${encodeURIComponent(rtcRoom)}&role=${rtcRole}`;
+  const sock = new WebSocket(wsUrl);
+  rtcWs = sock;
+
+  sock.onopen = () => {
+    clearInterval(rtcWsPingTimer);
+    // Keep Cloudflare Durable Object signaling WebSocket alive past 90s idle timeout.
+    rtcWsPingTimer = setInterval(() => {
+      if (sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.send("ping");
+        } catch {}
+      }
+    }, 25_000);
+  };
+
+  const sendBrowserHostOffer = async (targetPeerId) => {
+    const now = Date.now();
+    const prev = rtcHostOffersInFlight.get(targetPeerId) || 0;
+    if (now - prev < 3000 && rtcPeers.has(targetPeerId)) return;
+    rtcHostOffersInFlight.set(targetPeerId, now);
+    const pc = createRtcPeerConnection(targetPeerId, true);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    sendRtcSignal({ type: "offer", to: targetPeerId, sdp: offer });
+  };
+
+  sock.onmessage = async (ev) => {
+    if (ev.data === "pong") return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+
+    if (msg.type === "rtc_welcome") {
+      rtcSelfPeerId = msg.peer_id;
+      if (rtcPeers.size === 0) toast(`Joined room "${rtcRoom}" as ${rtcRole}`);
+      if (rtcRole === "viewer") {
+        // Prefer native OS-control host if multiple hosts share a room.
+        const hosts = (msg.peers || []).filter((p) => p.role === "host");
+        hosts.sort((a, b) => Number(Boolean(b.control)) - Number(Boolean(a.control)));
+        const preferred = hosts[0];
+        if (preferred && !rtcPeers.has(preferred.peer_id)) {
+          sendRtcSignal({ type: "request_offer", to: preferred.peer_id });
+        }
+      } else if (rtcRole === "host") {
+        const viewers = (msg.peers || []).filter((p) => p.role === "viewer");
+        for (const v of viewers) {
+          await sendBrowserHostOffer(v.peer_id);
+        }
+      }
+      void refreshRtcRooms();
+    } else if (msg.type === "peer_joined") {
+      if (rtcRole === "host" && msg.role === "viewer") {
+        await sendBrowserHostOffer(msg.peer_id);
+      } else if (rtcRole === "viewer" && msg.role === "host" && rtcPeers.size === 0) {
+        sendRtcSignal({ type: "request_offer", to: msg.peer_id });
+      }
+      void refreshRtcRooms();
+    } else if (msg.type === "request_offer" && rtcRole === "host" && msg.from) {
+      await sendBrowserHostOffer(msg.from);
+    } else if (msg.type === "offer" && msg.from && msg.sdp) {
+      // Replace any stale peer connection from the same host cleanly before answering.
+      const existing = rtcPeers.get(msg.from);
+      if (existing) {
+        try { existing.pc.close(); } catch {}
+        rtcPeers.delete(msg.from);
+      }
+      const pc = createRtcPeerConnection(msg.from, false);
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendRtcSignal({ type: "answer", to: msg.from, sdp: answer });
+    } else if (msg.type === "answer" && msg.from && msg.sdp) {
+      const entry = rtcPeers.get(msg.from);
+      if (entry && entry.pc.signalingState === "have-local-offer") {
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+      }
+    } else if (msg.type === "ice" && msg.from && msg.candidate) {
+      const entry = rtcPeers.get(msg.from);
+      if (entry) await entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+    } else if (msg.type === "peer_left" && msg.peer_id) {
+      const entry = rtcPeers.get(msg.peer_id);
+      if (entry) {
+        try { entry.pc.close(); } catch {}
+        rtcPeers.delete(msg.peer_id);
+        if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
+      }
+      void refreshRtcRooms();
+    }
+  };
+
+  sock.onclose = () => {
+    clearInterval(rtcWsPingTimer);
+    if (rtcWs === sock) rtcWs = null;
+    // Do NOT tear down active P2P/TURN media or screen capture when signaling WS drops;
+    // silently reconnect signaling in the background unless the user manually disconnected.
+    if (!rtcManualDisconnect && rtcRole) {
+      rtcWsReconnectTimer = setTimeout(() => {
+        if (!rtcManualDisconnect && rtcRole) openRtcSignalingSocket();
+      }, 2500);
+    }
+  };
+}
+
 async function joinRtcRoom(role) {
   disconnectRtc();
+  rtcManualDisconnect = false;
   rtcRole = role;
   rtcRoom = ($("rtcRoomInput")?.value || "desktop").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "desktop";
   if ($("rtcRoomInput")) $("rtcRoomInput").value = rtcRoom;
@@ -1313,83 +1448,27 @@ async function joinRtcRoom(role) {
     }
   }
 
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${proto}//${location.host}/api/rtc/ws?agent=${encodeURIComponent(activeAgentId)}&room=${encodeURIComponent(rtcRoom)}&role=${role}`;
-  rtcWs = new WebSocket(wsUrl);
   updateRtcUiState(true);
   startRtcStatsLoop();
-
-  rtcWs.onmessage = async (ev) => {
-    if (ev.data === "pong") return;
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch { return; }
-
-    if (msg.type === "rtc_welcome") {
-      rtcSelfPeerId = msg.peer_id;
-      toast(`Joined room "${rtcRoom}" as ${role}`);
-      if (role === "viewer") {
-        const hosts = (msg.peers || []).filter((p) => p.role === "host");
-        for (const h of hosts) sendRtcSignal({ type: "request_offer", to: h.peer_id });
-      } else if (role === "host") {
-        const viewers = (msg.peers || []).filter((p) => p.role === "viewer");
-        for (const v of viewers) {
-          const pc = createRtcPeerConnection(v.peer_id, true);
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          sendRtcSignal({ type: "offer", to: v.peer_id, sdp: offer });
-        }
-      }
-      void refreshRtcRooms();
-    } else if (msg.type === "peer_joined") {
-      if (role === "host" && msg.role === "viewer") {
-        const pc = createRtcPeerConnection(msg.peer_id, true);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        sendRtcSignal({ type: "offer", to: msg.peer_id, sdp: offer });
-      } else if (role === "viewer" && msg.role === "host") {
-        sendRtcSignal({ type: "request_offer", to: msg.peer_id });
-      }
-      void refreshRtcRooms();
-    } else if (msg.type === "request_offer" && role === "host" && msg.from) {
-      const pc = createRtcPeerConnection(msg.from, true);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      sendRtcSignal({ type: "offer", to: msg.from, sdp: offer });
-    } else if (msg.type === "offer" && msg.from && msg.sdp) {
-      const pc = createRtcPeerConnection(msg.from, false);
-      await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      sendRtcSignal({ type: "answer", to: msg.from, sdp: answer });
-    } else if (msg.type === "answer" && msg.from && msg.sdp) {
-      const entry = rtcPeers.get(msg.from);
-      if (entry) await entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-    } else if (msg.type === "ice" && msg.from && msg.candidate) {
-      const entry = rtcPeers.get(msg.from);
-      if (entry) await entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
-    } else if (msg.type === "peer_left" && msg.peer_id) {
-      const entry = rtcPeers.get(msg.peer_id);
-      if (entry) {
-        try { entry.pc.close(); } catch {}
-        rtcPeers.delete(msg.peer_id);
-        if ($("rtcStatPeers")) $("rtcStatPeers").textContent = String(rtcPeers.size);
-      }
-      void refreshRtcRooms();
-    }
-  };
-
-  rtcWs.onclose = () => {
-    if (rtcWs) disconnectRtc();
-  };
+  openRtcSignalingSocket();
 }
 
 function disconnectRtc() {
+  rtcManualDisconnect = true;
   clearInterval(rtcStatsTimer);
   rtcStatsTimer = null;
+  clearInterval(rtcWsPingTimer);
+  rtcWsPingTimer = null;
+  clearTimeout(rtcWsReconnectTimer);
+  rtcWsReconnectTimer = null;
+  rtcHostOffersInFlight.clear();
   if (rtcWs) {
     const s = rtcWs;
     rtcWs = null;
-    try { s.close(); } catch {}
+    try {
+      s.onclose = null;
+      s.close();
+    } catch {}
   }
   for (const entry of rtcPeers.values()) {
     try { entry.pc.close(); } catch {}

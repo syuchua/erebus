@@ -109,6 +109,7 @@ const inputCtrl = new OsInputController({ enabled: ALLOW_CONTROL, log });
 await inputCtrl.init();
 
 const peers = new Map(); // viewerPeerId -> { pc, dc, track }
+const offersInFlight = new Map(); // viewerPeerId -> timestamp
 let idleStopTimer = null;
 
 const streamer = new ScreenRtpStreamer({
@@ -136,6 +137,7 @@ function broadcastHostCaps() {
   const payload = JSON.stringify({
     type: "host_caps",
     control: caps.control,
+    trusted: caps.trusted,
     platform: caps.platform,
     screen: caps.screen,
     profile: streamer.profile,
@@ -184,7 +186,16 @@ function closePeer(peerId) {
   scheduleIdleCaptureStop();
 }
 
-async function createOfferForViewer(viewerId) {
+async function createOfferForViewer(viewerId, { force = false } = {}) {
+  const now = Date.now();
+  const prevTs = offersInFlight.get(viewerId) || 0;
+  // Deduplicate simultaneous peer_joined + request_offer signals for the same viewer.
+  if (!force && now - prevTs < 4000) {
+    log(`[rtc] Skipping duplicate offer for ${viewerId} (${now - prevTs}ms since previous)`);
+    return;
+  }
+  offersInFlight.set(viewerId, now);
+
   closePeer(viewerId);
   clearTimeout(idleStopTimer);
 
@@ -194,6 +205,9 @@ async function createOfferForViewer(viewerId) {
   } catch (err) {
     log(`[rtc] ICE refresh warning: ${err.message}`);
   }
+
+  // If another newer offer superseded us while awaiting ICE, abort cleanly.
+  if (offersInFlight.get(viewerId) !== now) return;
 
   const pc = new RTCPeerConnection({
     iceServers: ice.iceServers,
@@ -350,7 +364,7 @@ function connectSignaling() {
         await createOfferForViewer(msg.from);
       } else if (msg.type === "answer" && msg.from && msg.sdp) {
         const entry = peers.get(msg.from);
-        if (entry) {
+        if (entry && entry.pc.signalingState === "have-local-offer") {
           await entry.pc.setRemoteDescription(msg.sdp);
         }
       } else if (msg.type === "ice" && msg.from && msg.candidate) {
