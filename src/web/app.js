@@ -956,6 +956,56 @@ function wireRtcDataChannel(peerId, dc) {
   };
 }
 
+const RTC_PROFILES = {
+  "turn-720p": { maxWidth: 1280, maxHeight: 720, maxFps: 30, maxBitrate: 1_200_000, scaleDown: 1 },
+  "balanced-1080p": { maxWidth: 1920, maxHeight: 1080, maxFps: 30, maxBitrate: 2_500_000, scaleDown: 1 },
+  "lan-hd": { maxWidth: 2560, maxHeight: 1440, maxFps: 60, maxBitrate: 6_000_000, scaleDown: 1 },
+  "lan-native": { maxWidth: 3840, maxHeight: 2160, maxFps: 60, maxBitrate: 12_000_000, scaleDown: 1 },
+};
+
+function getSelectedRtcProfile() {
+  const key = $("rtcQualitySelect")?.value || "balanced-1080p";
+  return RTC_PROFILES[key] || RTC_PROFILES["balanced-1080p"];
+}
+
+async function applyRtcVideoQuality(pc, profile) {
+  const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+  if (!videoSender) return;
+  try {
+    const params = videoSender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+    const track = videoSender.track;
+    const settings = track?.getSettings?.() || {};
+    const actualW = Number(settings.width || 0);
+    // If OS ignored getDisplayMedia width cap on a 4K/Retina display, scale down in encoder too.
+    const computedScale =
+      actualW > profile.maxWidth ? Math.max(1, Number((actualW / profile.maxWidth).toFixed(2))) : profile.scaleDown;
+    params.encodings[0].maxBitrate = profile.maxBitrate;
+    params.encodings[0].maxFramerate = profile.maxFps;
+    params.encodings[0].scaleResolutionDownBy = computedScale;
+    params.degradationPreference = "maintain-framerate";
+    await videoSender.setParameters(params);
+  } catch {}
+}
+
+async function applyRtcProfileLive() {
+  if (rtcRole !== "host" || !rtcLocalStream) return;
+  const profile = getSelectedRtcProfile();
+  const vTrack = rtcLocalStream.getVideoTracks()[0];
+  if (vTrack) {
+    try {
+      vTrack.contentHint = profile.maxBitrate <= 1_500_000 ? "motion" : "detail";
+      await vTrack.applyConstraints({
+        width: { ideal: profile.maxWidth, max: profile.maxWidth },
+        height: { ideal: profile.maxHeight, max: profile.maxHeight },
+        frameRate: { ideal: profile.maxFps, max: profile.maxFps },
+      });
+    } catch {}
+  }
+  await Promise.all(Array.from(rtcPeers.values(), (entry) => applyRtcVideoQuality(entry.pc, profile)));
+  toast(`Applied profile: ${$("rtcQualitySelect")?.selectedOptions?.[0]?.textContent || "updated"}`);
+}
+
 function createRtcPeerConnection(peerId, isInitiator) {
   if (rtcPeers.has(peerId)) return rtcPeers.get(peerId).pc;
   const pc = new RTCPeerConnection({ iceServers: rtcIceConfig.iceServers || [] });
@@ -967,6 +1017,7 @@ function createRtcPeerConnection(peerId, isInitiator) {
     for (const track of rtcLocalStream.getTracks()) {
       pc.addTrack(track, rtcLocalStream);
     }
+    void applyRtcVideoQuality(pc, getSelectedRtcProfile());
   }
 
   if (isInitiator) {
@@ -1040,7 +1091,11 @@ function startRtcStatsLoop() {
         first.lastBytes = bytes;
         first.lastTs = now;
         const fps = videoStat.framesPerSecond ? `${Math.round(videoStat.framesPerSecond)} fps` : "";
-        if ($("rtcStatRate")) $("rtcStatRate").textContent = [mbps, fps].filter(Boolean).join(" · ");
+        const res =
+          videoStat.frameWidth && videoStat.frameHeight
+            ? `${videoStat.frameWidth}×${videoStat.frameHeight}`
+            : "";
+        if ($("rtcStatRate")) $("rtcStatRate").textContent = [mbps, fps, res].filter(Boolean).join(" · ");
       }
     } catch {}
   }, 2000);
@@ -1064,17 +1119,24 @@ async function joinRtcRoom(role) {
 
   if (role === "host") {
     try {
+      const profile = getSelectedRtcProfile();
       rtcLocalStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 60, max: 60 } },
+        video: {
+          width: { ideal: profile.maxWidth, max: profile.maxWidth },
+          height: { ideal: profile.maxHeight, max: profile.maxHeight },
+          frameRate: { ideal: profile.maxFps, max: profile.maxFps },
+        },
         audio: true,
       });
+      const vTrack = rtcLocalStream.getVideoTracks()[0];
+      if (vTrack) vTrack.contentHint = profile.maxBitrate <= 1_500_000 ? "motion" : "detail";
       const vid = $("rtcVideo");
       if (vid) {
         vid.srcObject = rtcLocalStream;
         vid.muted = true;
       }
       if ($("rtcPlaceholder")) $("rtcPlaceholder").hidden = true;
-      rtcLocalStream.getVideoTracks()[0]?.addEventListener("ended", () => disconnectRtc());
+      vTrack?.addEventListener("ended", () => disconnectRtc());
     } catch (err) {
       toast(err.message || "Screen share cancelled");
       rtcRole = null;
@@ -2563,6 +2625,7 @@ function wireEvents() {
   });
 
   // Remote WebRTC Screen Share (`/remote`)
+  $("rtcQualitySelect")?.addEventListener("change", () => void applyRtcProfileLive());
   $("rtcHostBtn")?.addEventListener("click", () => void joinRtcRoom("host"));
   $("rtcViewBtn")?.addEventListener("click", () => void joinRtcRoom("viewer"));
   $("rtcLeaveBtn")?.addEventListener("click", () => {

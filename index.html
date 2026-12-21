@@ -553,9 +553,18 @@
 
       <div class="subcard remote-controls">
         <div class="remote-bar">
-          <label class="field" style="min-width:160px;flex:0 0 190px;">
+          <label class="field" style="min-width:140px;flex:0 0 170px;">
             <span>Room Slug</span>
             <input id="rtcRoomInput" type="text" value="desktop" placeholder="desktop / macmini" />
+          </label>
+          <label class="field" style="min-width:190px;flex:0 0 230px;">
+            <span>Host Stream Profile</span>
+            <select id="rtcQualitySelect" title="Caps capture resolution & bitrate (critical for 4K monitors over TURN)">
+              <option value="turn-720p">Mobile / TURN · 720p 30fps (1.2 Mbps)</option>
+              <option value="balanced-1080p" selected>Balanced · 1080p 30fps (2.5 Mbps)</option>
+              <option value="lan-hd">LAN Crisp · 1440p 60fps (6 Mbps)</option>
+              <option value="lan-native">LAN Native · 4K 60fps (12 Mbps)</option>
+            </select>
           </label>
           <div class="remote-btns">
             <button type="button" class="btn-primary" id="rtcHostBtn">🖥 Share Screen (Host)</button>

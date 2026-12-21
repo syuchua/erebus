@@ -20,6 +20,8 @@ Erebus lives inside isolated per-shard **Cloudflare Durable Objects** (`primary`
   - **Cloudflare Email Routing (`email()` Worker)**: Gives Erebus an autonomous custom-domain inbox (`erebus@yourdomain`, with `+shard` routing like `erebus+work@yourdomain`), zero-dependency RFC 2822/MIME parser, auto-triage summaries, and `/inbox` + `email_list`/`email_read` tools.
   - **Cloudflare Browser Run (`BROWSER`) + R2 (`EREBUS_R2`) + Zig `edge-shell.wasm` (7.9 KiB)**: Headless Chromium CDP automation with durable eviction-safe cleanup, plus a restricted Zig WASM edge shell mounted onto `/workspace` (DO SQLite) and `/r2` (R2).
   - **Cloudflare AI Gateway**: Optional free proxy URL & `cf-aig-authorization` header for LLM caching, analytics, and rate limits across OpenAI, Anthropic, and Gemini.
+  - **QuickJS-WASM Pre-LLM Alarm Hooks (`quickjs.wasm`)**: Runs sandboxed user/agent-authored ES2023 JS (`ctx.fetch`, `ctx.fetchJson`, `ctx.sha256`, `ctx.state.get/set`) before waking the LLM — returns `{ action: "skip" }` or `{ action: "notify" }` at **0 LLM tokens** when nothing changed.
+  - **Authenticated WebRTC Screen Share (`/remote`)**: Durable Object WebSocket Hibernation signaling + Cloudflare Realtime TURN (**1,000 GB/mo free egress**) for low-latency P2P/TURN desktop sharing and encrypted DataChannel clipboard sync behind Blackwall Gate.
 - **Restrained Dark Cyber UI (~23.5 KiB gzip, zero frameworks)**:
   - **`/` Chat View**: Centered conversation stream, floating composer with Workers AI Whisper mic input, ultra-slim tmux status bar (`DO` shard, live state `IDLE → WAKING_DO → THINKING → TOOL_CALL`, Cloudflare Edge PoP & latency, `WS` link), single-line collapsible terminal tool logs, `/` slash-command autocomplete, and global `⌘K` command palette.
   - **`/admin` Control Plane**: `Soul / Prompt` (3 built-in presets including `EREBUS // BLACKWALL`, revision history rollback, and custom SQLite `/command` templates), `Models & Keys` (with live CF Edge Stack lights + AI Gateway + Browser/Shell controls), `Alarms / Cron` (with manual `Run Now`), `Storage & Inbox` (hybrid semantic SQLite memories + BGE-M3 re-index + Edge Email Inbox + activity log), and `MCP & Bridges` (Outbound MCP, Inbound OAuth 2.1, Outbound Push Channels for Bark/Feishu/Generic Webhook, and Inbound `/hooks/:id` GitHub/custom webhooks).
@@ -101,6 +103,8 @@ Go to **Repository → Settings → Secrets and variables → Actions**:
 | **Secret** | `AI_GATEWAY_TOKEN` | Optional | Optional `cf-aig-authorization` token for Authenticated AI Gateway. |
 | **Secret** | `EMAIL_ALLOWED_SENDERS` | Optional | Comma-separated allowlist for Email Routing Worker (e.g. `me@gmail.com,@yourdomain.com`). Empty allows all senders routed by your CF rule. |
 | **Secret** | `EMAIL_FORWARD_TO` | Optional | Optional verified destination email address to also receive a forwarded copy of inbound emails. |
+| **Secret** | `CF_TURN_KEY_ID` | Optional | Cloudflare Realtime TURN Key UID (`uid` from `npx cf realtime turn keys create --name "erebus-remote"`) for 1,000 GB/mo free WebRTC NAT relay on `/remote`. Can also be set in `/admin → MCP & Bridges`. |
+| **Secret** | `CF_TURN_API_TOKEN` | Optional | Cloudflare Realtime TURN Key secret (`secret` from `npx cf realtime turn keys create`) paired with `CF_TURN_KEY_ID`. |
 | **Secret** | `CF_ACCESS_TRUST_HEADER` | Optional | Set to `true` only if protecting `/` and `/admin` behind Cloudflare Access Zero Trust. |
 
 Once `CLOUDFLARE_API_TOKEN` (and optionally `EREBUS_TOKEN` / `EREBUS_DOMAIN`) are configured:
@@ -150,11 +154,25 @@ curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
   -d '{"url":"https://<your-erebus-domain>/telegram/webhook","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
 ```
 
-Telegram shares the exact same Durable Object session, SQLite memory vault, alarms, and unified `/slash` commands as the Web UI — and voice notes (`voice` / `audio`) are automatically transcribed at the edge via **Cloudflare Workers AI (`@cf/openai/whisper-large-v3-turbo`)**.
+Telegram shares the exact same Durable Object session, SQLite memory vault, alarms, and unified `/slash` commands (including `/stop` to cancel long-running turns) as the Web UI — replies run durably inside DO `alarm()` slices with live progress cards, automatic Markdown→HTML rich formatting, and voice notes transcribed at the edge via **Cloudflare Workers AI (`@cf/openai/whisper-large-v3-turbo`)**.
 
 ---
 
-## 6. Optional Autonomous Email Inbox (Cloudflare Email Routing)
+## 6. Optional WebRTC Screen Share & Cloudflare Free TURN (`/remote`)
+
+Open `https://<your-erebus-domain>/remote` (protected by Blackwall Gate) on your host machine to click **Share Screen (Host)**, then open `/remote` on your phone or laptop to click **Watch Room (Viewer)**.
+
+Direct P2P works out of the box via STUN. To enable Cloudflare's **1,000 GB/month free TURN NAT relay** for strict firewalls/mobile networks, create a key in one command:
+
+```bash
+npx cf realtime turn keys create --name "erebus-remote"
+```
+
+Put the returned `uid` into `CF_TURN_KEY_ID` and `secret` into `CF_TURN_API_TOKEN` (either in **`/admin` → MCP & Bridges → WebRTC Remote Relay**, `.secrets`, or GitHub Actions Secrets).
+
+---
+
+## 7. Optional Autonomous Email Inbox (Cloudflare Email Routing)
 
 Erebus exports a native Cloudflare `email()` handler with zero external MIME dependencies:
 
