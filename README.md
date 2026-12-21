@@ -21,10 +21,10 @@ Erebus lives inside isolated per-shard **Cloudflare Durable Objects** (`primary`
   - **Cloudflare Browser Run (`BROWSER`) + R2 (`EREBUS_R2`) + Zig `edge-shell.wasm` (7.9 KiB)**: Headless Chromium CDP automation with durable eviction-safe cleanup, plus a restricted Zig WASM edge shell mounted onto `/workspace` (DO SQLite) and `/r2` (R2).
   - **Cloudflare AI Gateway**: Optional free proxy URL & `cf-aig-authorization` header for LLM caching, analytics, and rate limits across OpenAI, Anthropic, and Gemini.
   - **QuickJS-WASM Pre-LLM Alarm Hooks (`quickjs.wasm`)**: Runs sandboxed user/agent-authored ES2023 JS (`ctx.fetch`, `ctx.fetchJson`, `ctx.sha256`, `ctx.state.get/set`) before waking the LLM — returns `{ action: "skip" }` or `{ action: "notify" }` at **0 LLM tokens** when nothing changed.
-  - **Authenticated WebRTC Screen Share (`/remote`)**: Durable Object WebSocket Hibernation signaling + Cloudflare Realtime TURN (**1,000 GB/mo free egress**) for low-latency P2P/TURN desktop sharing and encrypted DataChannel clipboard sync behind Blackwall Gate.
+  - **Authenticated WebRTC Remote Desktop & Control (`/remote`)**: Durable Object WebSocket Hibernation signaling + Cloudflare Realtime TURN (**1,000 GB/mo free egress**) for low-latency P2P/TURN desktop streaming, OS-level mouse/keyboard/touch control via an optional 0%-idle-CPU unattended native `host/` daemon (macOS/Windows/Linux), live 720p–4K bitrate switching, and encrypted DataChannel clipboard sync behind Blackwall Gate.
 - **Restrained Dark Cyber UI (~23.5 KiB gzip, zero frameworks)**:
   - **`/` Chat View**: Centered conversation stream, floating composer with Workers AI Whisper mic input, ultra-slim tmux status bar (`DO` shard, live state `IDLE → WAKING_DO → THINKING → TOOL_CALL`, Cloudflare Edge PoP & latency, `WS` link), single-line collapsible terminal tool logs, `/` slash-command autocomplete, and global `⌘K` command palette.
-  - **`/admin` Control Plane**: `Soul / Prompt` (3 built-in presets including `EREBUS // BLACKWALL`, revision history rollback, and custom SQLite `/command` templates), `Models & Keys` (with live CF Edge Stack lights + AI Gateway + Browser/Shell controls), `Alarms / Cron` (with manual `Run Now`), `Storage & Inbox` (hybrid semantic SQLite memories + BGE-M3 re-index + Edge Email Inbox + activity log), and `MCP & Bridges` (Outbound MCP, Inbound OAuth 2.1, Outbound Push Channels for Bark/Feishu/Generic Webhook, and Inbound `/hooks/:id` GitHub/custom webhooks).
+  - **`/admin` Control Plane**: `Soul / Prompt` (3 built-in presets including `EREBUS // BLACKWALL`, revision history rollback, and custom SQLite `/command` templates), `Models & Keys` (with live CF Edge Stack lights + AI Gateway + Browser/Shell controls + configurable Max Output Tokens), `Alarms / Cron` (QuickJS-WASM pre-LLM hook templates, `Dry Run Hook (0 Token)`, and manual `Run Now`), `Storage & Inbox` (hybrid semantic SQLite memories + BGE-M3 re-index + Edge Email Inbox + activity log), and `MCP & Bridges` (Outbound MCP, Inbound OAuth 2.1, Outbound Push Channels for Bark/Feishu/Generic Webhook, Inbound `/hooks/:id` GitHub/custom webhooks, and Cloudflare TURN config).
   - **Blackwall Gate**: Unauthenticated visitors see a pure monochrome terminal screen (`[BLACKWALL] ACCESS DENIED. NO ACTIVE DAEMON.`) with `HttpOnly` session cookie unlock (and optional Cloudflare Access support via `CF_ACCESS_TRUST_HEADER=true`).
 - **Unified Slash Command Engine**: Shared across Web PWA and Telegram (`/status`, `/cost`, `/soul`, `/model`, `/thinking`, `/remember`, `/memory`, `/forget`, `/search`, `/inbox`, `/notify`, `/alarm`, `/alarms`, `/run`, `/mcp`, `/rewind`, `/compact`, `/reset`, `/agent`, `/admin`, plus custom SQLite commands).
 - **Multi-Channel Push & Event Webhooks**:
@@ -166,15 +166,40 @@ Open `https://<your-erebus-domain>/remote` (protected by Blackwall Gate) for low
 - **24/7 Unattended Native Host + OS Mouse & Keyboard (`host/`)**: browsers cannot inject OS-level mouse/keyboard events or stay alive headless. Run the lightweight native Host daemon (`host/`, using FFmpeg hardware H.264 + `werift` pure-JS WebRTC + native macOS CoreGraphics / Windows Win32 / Linux `xdotool` input) with **0% idle CPU** when no Viewer is connected:
 
 ```bash
+# Prerequisites on Host machine: Node.js 22+ and FFmpeg
+#   macOS:   brew install ffmpeg   (uses Apple Silicon h264_videotoolbox hardware encoder + Swift CoreGraphics input)
+#   Windows: winget install Gyan.FFmpeg   (uses gdigrab + libx264 + built-in Win32 SendInput)
+#   Linux:   sudo apt install ffmpeg xdotool   (uses x11grab + libx264 + xdotool)
+
 # Install host dependencies and start unattended Host (auto-reads .secrets if present)
 npm --prefix host install
 EREBUS_URL=https://<your-erebus-domain> EREBUS_TOKEN=<EREBUS_TOKEN> EREBUS_ROOM=desktop npm --prefix host start
 
-# Or install as a macOS background LaunchAgent (auto-starts on login)
+# Or install as a macOS background LaunchAgent (auto-starts on login, 0% idle CPU)
 ./host/install-launchd.sh --url https://<your-erebus-domain> --room desktop
+# Uninstall LaunchAgent anytime:
+./host/install-launchd.sh --uninstall
 ```
 
-In `/remote` Viewer, toggle **🖱 Control: ON** for mouse, drag, scroll, keyboard, mobile touch gestures (tap = click, long-press = right-click, 2-finger = scroll), quick hotkeys (`⌘Space`, `⌘C`, `⌘V`, `Alt+Tab`), Unicode/CJK text injection, and live Viewer→Host stream quality switching (`720p 1.2Mbps` for mobile 5G over TURN ↔ `1440p/4K` on LAN).
+#### macOS Unattended Permissions (`launchd`)
+
+When running under macOS `launchd`, macOS TCC attributes screen-capture (`ffmpeg`) and mouse/keyboard injection (`erebus-input-macos`) permissions to the parent **`node`** binary:
+
+1. Open the Accessibility / Device Control permission pane directly:
+   ```bash
+   open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+   ```
+   *(Named **Accessibility / 辅助功能** on older macOS, or **Device Control & Data Access / 设备控制和数据访问** on macOS 27+.)*
+2. Click **`+`**, press `⌘⇧G`, and add your `node` binary path (printed by `which node`, e.g. `/Users/<you>/.nvm/versions/node/.../bin/node`), then enable the toggle. *(If your macOS version has a separate **Screen Recording** pane, enable the same `node` binary there too.)*
+3. Restart the background Host and verify `trusted=true`:
+   ```bash
+   launchctl kickstart -k "gui/$(id -u)/me.yuchu.erebus.remote-host"
+   tail -n 6 ~/Library/Logs/erebus-remote-host/stdout.log
+   ```
+
+> **Multi-machine tip**: Run `host/` on multiple computers with different `--room` slugs (e.g. `--room macmini` and `--room winpc`). All active hosts appear as one-tap pills in `/remote`.
+
+In `/remote` Viewer, connecting to an unattended Host automatically engages **🖱 Control: ON** for mouse, drag, scroll, keyboard, fullscreen, mobile touch gestures (tap = click, long-press = right-click, 2-finger = scroll), quick hotkeys (`⌘Space`, `⌘C`, `⌘V`, `Alt+Tab`), Unicode/CJK text injection, and live Viewer→Host stream quality switching (`720p 1.2Mbps` for mobile 5G over TURN ↔ `1440p/4K` on LAN).
 
 Direct P2P works out of the box via STUN. To enable Cloudflare's **1,000 GB/month free TURN NAT relay** for strict firewalls/mobile networks, create a key in one command:
 
