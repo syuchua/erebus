@@ -431,6 +431,7 @@ async function refreshStatus() {
       $("cfgKeyHint").textContent = st.config.has_api_key ? `(saved: ${st.config.api_key_hint})` : "(not set)";
       $("cfgThinking").value = st.config.thinking_level || "off";
       $("cfgContext").value = st.config.context_mode || "auto";
+      if ($("cfgMaxTokens")) $("cfgMaxTokens").value = String(st.config.max_tokens || 16384);
       $("cfgMaxSteps").value = String(st.config.max_steps || 64);
       $("cfgTgChat").value = st.config.telegram_chat_id || "";
       $("cfgShellEnabled").value = String(Boolean(st.config.edge_shell_enabled));
@@ -1881,6 +1882,7 @@ function wireEvents() {
       model: $("cfgModel").value.trim(),
       thinking_level: $("cfgThinking").value,
       context_mode: $("cfgContext").value,
+      max_tokens: Number($("cfgMaxTokens")?.value) || 16384,
       max_steps: Number($("cfgMaxSteps").value) || 64,
       telegram_chat_id: $("cfgTgChat").value.trim(),
       edge_shell_enabled: $("cfgShellEnabled").value === "true",

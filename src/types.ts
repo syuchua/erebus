@@ -47,6 +47,7 @@ export interface AgentConfig {
   system_prompt: string;
   thinking_level: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   context_mode: "off" | "auto" | "on";
+  max_tokens: number;
   max_steps: number;
   telegram_chat_id: string;
   edge_shell_enabled?: boolean;

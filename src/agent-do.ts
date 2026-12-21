@@ -654,6 +654,7 @@ export class ErebusAgent extends DurableObject<Env> {
       system_prompt: DEFAULT_SYSTEM_PROMPT,
       thinking_level: "off",
       context_mode: "auto",
+      max_tokens: 16384,
       max_steps: 64,
       telegram_chat_id: this.env.TELEGRAM_ALLOWED_CHAT_ID || "",
       edge_shell_enabled: false,
@@ -687,6 +688,11 @@ export class ErebusAgent extends DurableObject<Env> {
       const preset = parsed.soul_preset || defaults.soul_preset;
       const rawSteps = Number(parsed.max_steps);
       const maxSteps = Number.isFinite(rawSteps) && rawSteps >= 8 ? Math.min(200, Math.floor(rawSteps)) : defaults.max_steps;
+      const rawMaxTokens = Number(parsed.max_tokens);
+      const maxTokens =
+        Number.isFinite(rawMaxTokens) && rawMaxTokens >= 512
+          ? Math.min(65536, Math.floor(rawMaxTokens))
+          : defaults.max_tokens;
       return {
         provider,
         endpoint: parsed.endpoint || defaults.endpoint || defaultEndpointFor(provider),
@@ -696,6 +702,7 @@ export class ErebusAgent extends DurableObject<Env> {
         system_prompt: parsed.system_prompt || defaults.system_prompt,
         thinking_level: parsed.thinking_level || defaults.thinking_level,
         context_mode: parsed.context_mode || defaults.context_mode,
+        max_tokens: maxTokens,
         max_steps: maxSteps,
         telegram_chat_id: parsed.telegram_chat_id ?? defaults.telegram_chat_id,
         edge_shell_enabled: parsed.edge_shell_enabled === true,
@@ -802,6 +809,7 @@ export class ErebusAgent extends DurableObject<Env> {
       model: cfg.model,
       api_key: cfg.api_key,
       system_prompt: cfg.system_prompt + memContext,
+      max_tokens: cfg.max_tokens,
       thinking_level: cfg.thinking_level,
       context_mode: cfg.context_mode,
       compaction: { enabled: true, reserve_tokens: 16384, keep_recent_tokens: 20000 },
@@ -821,6 +829,7 @@ export class ErebusAgent extends DurableObject<Env> {
           model: cfg.model,
           api_key: cfg.api_key,
           system_prompt: cfg.system_prompt + memContext,
+          max_tokens: cfg.max_tokens,
           thinking_level: cfg.thinking_level,
           context_mode: cfg.context_mode,
         });
@@ -1579,6 +1588,10 @@ export class ErebusAgent extends DurableObject<Env> {
           }
         } else if (action.action === "done" || action.action === "idle") {
           finalText = action.action === "done" ? action.text : "";
+          const hitLength = action.action === "done" && action.stop_reason === "length";
+          if (hitLength) {
+            finalText += `\n\n[⚠️ 输出达到 max_tokens (${cfg.max_tokens}) 上限，可在 /admin → Models & Keys 调大 Max Output Tokens]`;
+          }
           this.saveSnapshot(session);
           this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
           this.logActivity(data.source || "telegram", `Telegram turn complete (${cfg.model})`, finalText.slice(0, 300));
@@ -1867,7 +1880,7 @@ export class ErebusAgent extends DurableObject<Env> {
         const lines = [
           `DO Instance: \`${st.agent_id}\` · State: \`${st.state}\``,
           `Kernel: \`zpi-core.wasm ${st.wasm.version}\` (${st.wasm.target})`,
-          `Model: \`${st.config.provider} / ${st.config.model}\` · Thinking: \`${st.config.thinking_level}\``,
+          `Model: \`${st.config.provider} / ${st.config.model}\` · Thinking: \`${st.config.thinking_level}\` · Max Tokens: \`${st.config.max_tokens}\``,
           `Soul: \`${st.config.soul_preset}\` · Context Mode: \`${st.config.context_mode}\``,
           `CF Edge Stack: ${capTags || "DO SQLite"}`,
           `SQLite Vault: **${st.counts.memories}** memories (${st.counts.indexed_memories ?? 0} semantic) · **${st.counts.emails ?? 0}** emails · **${st.counts.active_schedules}** alarms · **${st.counts.webhooks ?? 0}** webhooks · **${st.counts.enabled_mcp_servers}** MCP`,
@@ -2445,6 +2458,10 @@ export class ErebusAgent extends DurableObject<Env> {
       system_prompt: nextPrompt,
       thinking_level: patch.thinking_level ?? cur.thinking_level,
       context_mode: patch.context_mode ?? cur.context_mode,
+      max_tokens:
+        patch.max_tokens !== undefined && Number.isFinite(Number(patch.max_tokens))
+          ? Math.min(65536, Math.max(512, Math.floor(Number(patch.max_tokens))))
+          : cur.max_tokens,
       max_steps:
         patch.max_steps !== undefined && Number.isFinite(Number(patch.max_steps))
           ? Math.min(200, Math.max(8, Math.floor(Number(patch.max_steps))))
@@ -3739,6 +3756,11 @@ export class ErebusAgent extends DurableObject<Env> {
           } else if (action.action === "done" || action.action === "idle") {
             finalText = action.action === "done" ? action.text : "";
             finalThinking = action.action === "done" ? action.thinking : "";
+            if (action.action === "done" && action.stop_reason === "length") {
+              const warn = `\n\n[⚠️ 输出达到 max_tokens (${cfg.max_tokens}) 上限，可在 /admin → Models & Keys 调大 Max Output Tokens]`;
+              finalText += warn;
+              await emit("text_delta", { type: "text_delta", text: warn });
+            }
             this.saveSnapshot(session);
             const stats = action.action === "done" ? action.stats : session.stats();
             this.logActivity("chat", `Web chat turn (${cfg.model})`, finalText.slice(0, 240));

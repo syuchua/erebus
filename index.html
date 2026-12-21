@@ -221,7 +221,7 @@
                 <input id="cfgTgChat" type="text" placeholder="Auto-filled on first bot message" />
               </label>
             </div>
-            <div class="row-3">
+            <div class="row-2">
               <label class="field">
                 <span>Thinking Effort</span>
                 <select id="cfgThinking">
@@ -241,6 +241,10 @@
                   <option value="on">on</option>
                   <option value="off">off</option>
                 </select>
+              </label>
+              <label class="field">
+                <span>Max Output Tokens</span>
+                <input id="cfgMaxTokens" type="number" min="512" max="65536" step="512" value="16384" title="Total output + thinking token budget per LLM call (keep >=16384 when thinking is enabled)" />
               </label>
               <label class="field">
                 <span>Max Steps / Turn</span>
