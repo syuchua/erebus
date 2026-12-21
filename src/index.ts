@@ -162,67 +162,88 @@ async function handleTelegramWebhook(request: Request, env: Env, ctx: ExecutionC
   const agentId = sanitizeAgentSlug(env.EREBUS_AGENT_ID, "primary");
   const stub = getAgentStub(env, agentId);
 
+  const dispatchText = async (text: string, source: "telegram" | "telegram_voice") => {
+    await stub.setAgentIdentity(agentId);
+    const st = await stub.getStatus();
+    if (!st.config.telegram_chat_id) {
+      await stub.updateConfig({ telegram_chat_id: String(chatId) });
+    }
+
+    // Normalize `/cmd@BotName args` -> `/cmd args` for Telegram group/bot menus.
+    const normalized = text.replace(/^\/([a-zA-Z0-9_-]+)@[a-zA-Z0-9_]+(\s|$)/, "/$1$2");
+
+    // Unified DO slash command engine shared with Web PWA (instant commands reply directly).
+    if (normalized.startsWith("/")) {
+      const cmdRes = await stub.executeSlashCommand(normalized);
+      if (cmdRes.handled && cmdRes.kind === "reply") {
+        await sendTelegramMessage(botToken, chatId, `[${cmdRes.title}]\n\n${cmdRes.text}`, {
+          replyToMessageId: replyTo,
+        });
+        return;
+      }
+      if (cmdRes.handled && cmdRes.kind === "expand_prompt") {
+        await stub.enqueueTelegramTurn({
+          chat_id: String(chatId),
+          prompt: cmdRes.prompt,
+          reply_to_message_id: replyTo,
+          source,
+        });
+        return;
+      }
+    }
+
+    // Hand off multi-step LLM execution to Durable Object `runtime_jobs` + `alarm()`
+    // so multi-minute thinking/tool runs never get killed by stateless Worker waitUntil limits.
+    await stub.enqueueTelegramTurn({
+      chat_id: String(chatId),
+      prompt: normalized,
+      reply_to_message_id: replyTo,
+      source,
+    });
+  };
+
+  if (rawText) {
+    try {
+      await dispatchText(rawText, "telegram");
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await sendTelegramMessage(botToken, chatId, `❌ Erebus error: ${errMsg}`, { replyToMessageId: replyTo });
+    }
+    return jsonResponse({ ok: true });
+  }
+
+  // Voice/audio transcription (~1-4s via Workers AI Whisper) runs asynchronously, then enqueues durable DO turn.
   ctx.waitUntil(
     (async () => {
       try {
-        await stub.setAgentIdentity(agentId);
-        const st = await stub.getStatus();
-        if (!st.config.telegram_chat_id) {
-          await stub.updateConfig({ telegram_chat_id: String(chatId) });
-        }
-
-        let text = rawText;
-        if (!text && voiceFileId) {
-          if (!env.AI) {
-            await sendTelegramMessage(
-              botToken,
-              chatId,
-              "Voice transcription requires the Cloudflare Workers AI (`AI`) binding.",
-              { replyToMessageId: replyTo },
-            );
-            return;
-          }
-          await sendTelegramChatAction(botToken, chatId, "typing");
-          const { bytes } = await downloadTelegramFile(botToken, voiceFileId, MAX_WHISPER_AUDIO_BYTES);
-          const tr = await transcribeAudioWithWhisper(env.AI, bytes);
-          if (!tr.text) {
-            await sendTelegramMessage(botToken, chatId, "(Could not transcribe voice note — no speech detected)", {
-              replyToMessageId: replyTo,
-            });
-            return;
-          }
-          text = tr.text;
+        if (!env.AI) {
           await sendTelegramMessage(
             botToken,
             chatId,
-            `🎙️ [${tr.language || "whisper"}] ${text}`,
+            "Voice transcription requires the Cloudflare Workers AI (`AI`) binding.",
             { replyToMessageId: replyTo },
           );
+          return;
         }
-
-        // Unified DO slash command engine shared with Web PWA
-        if (text.startsWith("/")) {
-          const cmdRes = await stub.executeSlashCommand(text);
-          if (cmdRes.handled && cmdRes.kind === "reply") {
-            await sendTelegramMessage(botToken, chatId, `[${cmdRes.title}]\n\n${cmdRes.text}`, {
-              replyToMessageId: replyTo,
-            });
-            return;
-          }
-          if (cmdRes.handled && cmdRes.kind === "expand_prompt") {
-            await sendTelegramChatAction(botToken, chatId, "typing");
-            const res = await stub.runPrompt(cmdRes.prompt, "telegram");
-            await sendTelegramMessage(botToken, chatId, res.text || "(empty reply)", { replyToMessageId: replyTo });
-            return;
-          }
-        }
-
         await sendTelegramChatAction(botToken, chatId, "typing");
-        const res = await stub.runPrompt(text, voiceFileId ? "telegram_voice" : "telegram");
-        await sendTelegramMessage(botToken, chatId, res.text || "(empty reply)", { replyToMessageId: replyTo });
+        const { bytes } = await downloadTelegramFile(botToken, voiceFileId, MAX_WHISPER_AUDIO_BYTES);
+        const tr = await transcribeAudioWithWhisper(env.AI, bytes);
+        if (!tr.text) {
+          await sendTelegramMessage(botToken, chatId, "(Could not transcribe voice note — no speech detected)", {
+            replyToMessageId: replyTo,
+          });
+          return;
+        }
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `🎙️ [${tr.language || "whisper"}] ${tr.text}`,
+          { replyToMessageId: replyTo },
+        );
+        await dispatchText(tr.text, "telegram_voice");
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        await sendTelegramMessage(botToken, chatId, `Erebus error: ${errMsg}`, { replyToMessageId: replyTo });
+        await sendTelegramMessage(botToken, chatId, `❌ Erebus error: ${errMsg}`, { replyToMessageId: replyTo });
       }
     })(),
   );

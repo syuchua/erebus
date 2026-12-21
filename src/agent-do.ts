@@ -14,6 +14,14 @@ import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "./browser-c
 import { runEdgeShellWasm } from "./edge-shell-host.ts";
 import { closeBrowserRunSession, earliestAlarmTime, runtimeJobRetryDelay } from "./runtime-jobs.ts";
 import edgeShellWasm from "./vendor/edge-shell.wasm";
+import {
+  deleteTelegramMessage,
+  editTelegramMessage,
+  formatTelegramProgressCard,
+  sendTelegramChatAction,
+  sendTelegramMessage,
+  sendTelegramMessageWithId,
+} from "./telegram.ts";
 import { applyAiGatewayToRequest, normalizeGatewayBaseUrl } from "./ai-gateway.ts";
 import {
   embedTextsWithBgeM3,
@@ -301,9 +309,24 @@ function formatBytes(n: number): string {
 }
 
 const SUBREQUEST_SOFT_BUDGET = 34;
+const TELEGRAM_SLICE_MAX_MS = 45_000;
+const TELEGRAM_LEASE_MS = 180_000;
 const BROWSER_SESSION_FALLBACK_MS = 4 * 60_000;
 const CONTINUE_CHECKPOINT_PROMPT =
   "[Edge continuation checkpoint: resume directly from the tool results above and complete the user's request without repeating completed tool calls.]";
+
+interface TelegramTurnJobPayload {
+  chat_id: string;
+  reply_to_message_id?: number;
+  status_msg_id?: number | null;
+  prompt: string;
+  source: string;
+  steps_done: number;
+  continuation: boolean;
+  checkpoints: number;
+  started_at: number;
+  last_tools: string[];
+}
 
 export class ErebusAgent extends DurableObject<Env> {
   private sql: SqlStorage;
@@ -311,6 +334,8 @@ export class ErebusAgent extends DurableObject<Env> {
   private browserCdpSession: BrowserCdpSession;
   private turnBusy = false;
   private runState: AgentRunState = "IDLE";
+  private activeTelegramAbort: AbortController | null = null;
+  private telegramCancelRequested = false;
   private mcpPool = new Map<string, { url: string; token: string; client: ZpiMcpClient; connectedAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -1160,14 +1185,471 @@ export class ErebusAgent extends DurableObject<Env> {
       .toArray();
     const nextAt = earliestAlarmTime(scheduleRows[0]?.next_at, runtimeRows[0]?.next_at);
     if (nextAt !== null) {
-      await this.ctx.storage.setAlarm(Math.max(nextAt, Date.now() + 1_000));
+      await this.ctx.storage.setAlarm(Math.max(nextAt, Date.now() + 300));
     } else {
       await this.ctx.storage.deleteAlarm();
     }
     return nextAt;
   }
 
+  async enqueueTelegramTurn(input: {
+    chat_id: string | number;
+    prompt: string;
+    reply_to_message_id?: number;
+    source?: string;
+  }): Promise<{ job_id: string; queued_ahead: number; status_msg_id: number | null }> {
+    const chatId = String(input.chat_id || "").trim();
+    const prompt = String(input.prompt || "").trim();
+    if (!chatId || !prompt) throw new Error("chat_id and prompt are required");
+
+    const cfg = this.loadConfig();
+    if (!cfg.api_key) {
+      const errMsg = "No LLM API key configured yet. Open /admin → Models & Keys to configure your model.";
+      if (this.env.TELEGRAM_BOT_TOKEN) {
+        await sendTelegramMessage(this.env.TELEGRAM_BOT_TOKEN, chatId, `❌ ${errMsg}`, {
+          replyToMessageId: input.reply_to_message_id,
+        });
+      }
+      throw new Error(errMsg);
+    }
+
+    const pendingRows = this.sql
+      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM runtime_jobs WHERE owner = 'telegram' AND fn = 'run_turn'")
+      .one();
+    const queuedAhead = Number(pendingRows.c || 0) + (this.turnBusy && Number(pendingRows.c || 0) === 0 ? 1 : 0);
+
+    let statusMsgId: number | null = null;
+    if (this.env.TELEGRAM_BOT_TOKEN) {
+      const initialText = formatTelegramProgressCard({
+        phase: queuedAhead > 0 ? "QUEUED" : "WAKING_DO",
+        model: cfg.model,
+        detail: queuedAhead > 0 ? "已加入队列，等待前序任务完成…" : "已收到请求，正在边缘唤醒 DO 节点…",
+        queuedAhead,
+      });
+      statusMsgId = await sendTelegramMessageWithId(this.env.TELEGRAM_BOT_TOKEN, chatId, initialText, {
+        replyToMessageId: input.reply_to_message_id,
+      });
+    }
+
+    const jobId = `tg:${Date.now()}:${randomToken("j", 4)}`;
+    const payload: TelegramTurnJobPayload = {
+      chat_id: chatId,
+      reply_to_message_id: input.reply_to_message_id,
+      status_msg_id: statusMsgId,
+      prompt,
+      source: input.source || "telegram",
+      steps_done: 0,
+      continuation: false,
+      checkpoints: 0,
+      started_at: Date.now(),
+      last_tools: [],
+    };
+    this.sql.exec(
+      "INSERT INTO runtime_jobs (id, owner, fn, payload, run_at, attempts) VALUES (?, 'telegram', 'run_turn', ?, ?, 0)",
+      jobId,
+      JSON.stringify(payload),
+      Date.now() + 200,
+    );
+    await this.reconcileAlarm();
+    this.logActivity("telegram", `Queued durable Telegram turn ${jobId}`, prompt.slice(0, 140));
+    return { job_id: jobId, queued_ahead: queuedAhead, status_msg_id: statusMsgId };
+  }
+
+  async cancelTelegramTasks(): Promise<{ cancelled: number; was_running: boolean }> {
+    const rows = this.sql
+      .exec<{ id: string; payload: string }>(
+        "SELECT id, payload FROM runtime_jobs WHERE owner = 'telegram' AND fn = 'run_turn'",
+      )
+      .toArray();
+    const wasRunning = Boolean(this.activeTelegramAbort);
+    this.telegramCancelRequested = true;
+    try {
+      this.activeTelegramAbort?.abort();
+    } catch {}
+    if (rows.length > 0) {
+      this.sql.exec("DELETE FROM runtime_jobs WHERE owner = 'telegram' AND fn = 'run_turn'");
+      await this.reconcileAlarm();
+      if (this.env.TELEGRAM_BOT_TOKEN) {
+        for (const r of rows) {
+          try {
+            const p = JSON.parse(r.payload) as TelegramTurnJobPayload;
+            if (p.status_msg_id) {
+              await editTelegramMessage(
+                this.env.TELEGRAM_BOT_TOKEN,
+                p.chat_id,
+                p.status_msg_id,
+                formatTelegramProgressCard({
+                  phase: "CANCELLED",
+                  detail: "任务已由 /stop 中止。",
+                  elapsedMs: Date.now() - (p.started_at || Date.now()),
+                  step: p.steps_done,
+                  checkpoints: p.checkpoints,
+                }),
+              );
+            }
+          } catch {}
+        }
+      }
+    }
+    if (rows.length > 0 || wasRunning) {
+      this.logActivity("telegram", `Cancelled ${rows.length} Telegram job(s)`);
+    }
+    return { cancelled: rows.length, was_running: wasRunning };
+  }
+
+  private async runTelegramTurnJob(job: { id: string; payload: string; attempts: number }): Promise<void> {
+    let data: TelegramTurnJobPayload;
+    try {
+      data = JSON.parse(job.payload) as TelegramTurnJobPayload;
+    } catch {
+      this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+      return;
+    }
+
+    const botToken = this.env.TELEGRAM_BOT_TOKEN || "";
+    const cfg = this.loadConfig();
+
+    const finishWithError = async (errMsg: string) => {
+      this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+      this.logActivity("error", "Telegram durable turn failed", errMsg);
+      if (botToken) {
+        if (data.status_msg_id) {
+          await editTelegramMessage(
+            botToken,
+            data.chat_id,
+            data.status_msg_id,
+            formatTelegramProgressCard({
+              phase: "ERROR",
+              model: cfg.model,
+              detail: errMsg.slice(0, 1200),
+              elapsedMs: Date.now() - data.started_at,
+              step: data.steps_done,
+              checkpoints: data.checkpoints,
+              recentTools: data.last_tools,
+            }),
+          );
+        }
+        await sendTelegramMessage(botToken, data.chat_id, `❌ Erebus error: ${errMsg}`, {
+          replyToMessageId: data.reply_to_message_id,
+        });
+      }
+    };
+
+    if (job.attempts >= 3) {
+      await finishWithError("任务多次在边缘节点重启中断，请重试或发送 /status 查看日志。");
+      return;
+    }
+
+    if (this.turnBusy) {
+      this.sql.exec("UPDATE runtime_jobs SET run_at = ? WHERE id = ?", Date.now() + 5_000, job.id);
+      if (botToken && data.status_msg_id) {
+        await editTelegramMessage(
+          botToken,
+          data.chat_id,
+          data.status_msg_id,
+          formatTelegramProgressCard({
+            phase: "QUEUED",
+            model: cfg.model,
+            detail: "当前有其他对话正在执行，等待接管中…",
+            elapsedMs: Date.now() - data.started_at,
+            step: data.steps_done,
+          }),
+        );
+      }
+      return;
+    }
+
+    if (!cfg.api_key) {
+      await finishWithError("No LLM API key configured yet. Open /admin → Models & Keys.");
+      return;
+    }
+
+    // Acquire a durable lease on this job so concurrent alarms won't double-run while slow LLM calls stream.
+    this.sql.exec(
+      "UPDATE runtime_jobs SET attempts = attempts + 1, run_at = ? WHERE id = ?",
+      Date.now() + TELEGRAM_LEASE_MS,
+      job.id,
+    );
+
+    const isJobCancelled = (): boolean => {
+      if (this.telegramCancelRequested) return true;
+      const exists = this.sql.exec<{ id: string }>("SELECT id FROM runtime_jobs WHERE id = ?", job.id).toArray();
+      return exists.length === 0;
+    };
+
+    const ac = new AbortController();
+    this.activeTelegramAbort = ac;
+    this.telegramCancelRequested = false;
+    this.turnBusy = true;
+    this.setRunState("WAKING_DO", data.continuation ? "telegram resume" : "telegram");
+
+    let subrequestsUsed = 0;
+    const countSubrequest = (n = 1) => {
+      subrequestsUsed += n;
+    };
+
+    let lastStatusPushAt = 0;
+    let lastTypingAt = 0;
+    let currentPhase: "WAKING_DO" | "THINKING" | "TOOL_CALL" | "CHECKPOINT" = "WAKING_DO";
+    let currentDetail = data.continuation ? "正在从断点快照恢复思考…" : "正在装载 WASM 上下文…";
+    let stepsDone = data.steps_done || 0;
+    let streamedChars = 0;
+    const recentTools = [...(data.last_tools || [])];
+    const sliceStartedAt = Date.now();
+
+    const pushProgress = async (
+      phase: "WAKING_DO" | "THINKING" | "TOOL_CALL" | "CHECKPOINT",
+      detail: string,
+      force = false,
+    ) => {
+      currentPhase = phase;
+      currentDetail = detail;
+      if (!botToken) return;
+      const now = Date.now();
+      const canSpend = subrequestsUsed < SUBREQUEST_SOFT_BUDGET - 4;
+      if (force || (now - lastStatusPushAt >= 6_000 && canSpend)) {
+        lastStatusPushAt = now;
+        if (data.status_msg_id) {
+          countSubrequest(1);
+          await editTelegramMessage(
+            botToken,
+            data.chat_id,
+            data.status_msg_id,
+            formatTelegramProgressCard({
+              phase,
+              model: cfg.model,
+              detail,
+              step: stepsDone,
+              maxSteps: cfg.max_steps,
+              elapsedMs: now - data.started_at,
+              checkpoints: data.checkpoints,
+              recentTools,
+            }),
+          );
+        }
+      }
+      if ((force || now - lastTypingAt >= 8_000) && canSpend) {
+        lastTypingAt = now;
+        countSubrequest(1);
+        await sendTelegramChatAction(botToken, data.chat_id, "typing");
+      }
+    };
+
+    const heartbeatTimer = setInterval(() => {
+      if (isJobCancelled()) {
+        ac.abort();
+        return;
+      }
+      const suffix = streamedChars > 0 ? `（已生成约 ${streamedChars} 字）` : "";
+      void pushProgress(currentPhase, `${currentDetail}${suffix}`, false);
+    }, 7_000);
+
+    const { session, mcpClients, mcpRouters } = await this.openHydratedSession(countSubrequest);
+    try {
+      const promptToPush = data.continuation ? CONTINUE_CHECKPOINT_PROMPT : data.prompt;
+      session.pushUser(promptToPush);
+      await pushProgress("THINKING", data.continuation ? "已恢复断点快照，继续执行…" : "正在请求模型思考…", true);
+
+      const maxSteps = cfg.max_steps;
+      let finished = false;
+      let checkpointed = false;
+      let finalText = "";
+
+      while (stepsDone < maxSteps) {
+        if (isJobCancelled() || ac.signal.aborted) {
+          session.abort({ keepPartialText: true });
+          this.saveSnapshot(session);
+          this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+          if (botToken && data.status_msg_id) {
+            await editTelegramMessage(
+              botToken,
+              data.chat_id,
+              data.status_msg_id,
+              formatTelegramProgressCard({
+                phase: "CANCELLED",
+                model: cfg.model,
+                detail: "已中止当前任务（已保留已生成的上下文快照）。",
+                elapsedMs: Date.now() - data.started_at,
+                step: stepsDone,
+                checkpoints: data.checkpoints,
+              }),
+            );
+          }
+          finished = true;
+          break;
+        }
+
+        const action = session.step();
+        stepsDone += 1;
+
+        if (action.action === "http_request") {
+          const hitSubrequestCap = subrequestsUsed >= SUBREQUEST_SOFT_BUDGET;
+          const hitSliceTimeCap = stepsDone > data.steps_done + 1 && Date.now() - sliceStartedAt >= TELEGRAM_SLICE_MAX_MS;
+          if (hitSubrequestCap || hitSliceTimeCap) {
+            this.saveSnapshot(session);
+            const nextPayload: TelegramTurnJobPayload = {
+              ...data,
+              steps_done: stepsDone - 1,
+              continuation: true,
+              checkpoints: (data.checkpoints || 0) + 1,
+              last_tools: recentTools.slice(-8),
+            };
+            this.sql.exec(
+              "UPDATE runtime_jobs SET payload = ?, run_at = ?, attempts = 0 WHERE id = ?",
+              JSON.stringify(nextPayload),
+              Date.now() + 400,
+              job.id,
+            );
+            this.logActivity(
+              "telegram",
+              `Telegram checkpoint #${nextPayload.checkpoints} (step ${stepsDone - 1}, subreq ${subrequestsUsed})`,
+            );
+            await pushProgress(
+              "CHECKPOINT",
+              `已保存 WASM 快照，自动切换新边缘实例继续执行（#${nextPayload.checkpoints}）…`,
+              true,
+            );
+            checkpointed = true;
+            finished = true;
+            break;
+          }
+
+          this.setRunState("THINKING", cfg.model);
+          streamedChars = 0;
+          await pushProgress("THINKING", "模型推理中…", stepsDone === 1);
+          countSubrequest(1);
+          await this.runSseTransport(
+            cfg,
+            action,
+            (chunk) => {
+              const events = session.feedSse(chunk);
+              for (const ev of events) {
+                if (ev.type === "text_delta" || ev.type === "thinking_delta") {
+                  streamedChars += String((ev as { text?: string }).text || "").length;
+                }
+              }
+            },
+            {
+              retries: 2,
+              signal: ac.signal,
+              onRetry: () => countSubrequest(1),
+            },
+          );
+          session.finishStream();
+        } else if (action.action === "tool_calls") {
+          const names = action.calls.map((c) => c.name);
+          for (const n of names) {
+            recentTools.push(n);
+            if (recentTools.length > 8) recentTools.shift();
+          }
+          this.setRunState("TOOL_CALL", names.join(", "));
+          await pushProgress("TOOL_CALL", `正在调用工具：${names.join(", ")}`, true);
+
+          const results = await Promise.all(
+            action.calls.map(async (call) => {
+              try {
+                for (const r of mcpRouters) {
+                  if (r.isMcpTool(call.name)) {
+                    countSubrequest(1);
+                    return await r.executeTool(call);
+                  }
+                }
+                if (call.name === "web_fetch") countSubrequest(2);
+                if (call.name === "edge_sh") countSubrequest(8);
+                if (call.name.startsWith("browser_")) countSubrequest(4);
+                return await this.executeBuiltinTool(call);
+              } catch (toolErr) {
+                const emsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+                return { output: `Tool error: ${emsg}`, is_error: true };
+              }
+            }),
+          );
+
+          for (let idx = 0; idx < action.calls.length; idx++) {
+            const call = action.calls[idx];
+            const result = results[idx];
+            session.submitToolResult({
+              tool_call_id: call.id,
+              tool_name: call.name,
+              output: result.output ?? "",
+              is_error: Boolean(result.is_error),
+              hint: result.hint ?? "",
+              images: (result as { images?: Array<{ mime_type: string; data: string }> }).images,
+            });
+          }
+        } else if (action.action === "done" || action.action === "idle") {
+          finalText = action.action === "done" ? action.text : "";
+          this.saveSnapshot(session);
+          this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+          this.logActivity(data.source || "telegram", `Telegram turn complete (${cfg.model})`, finalText.slice(0, 300));
+          this.broadcastWs({ type: "session_updated", reason: data.source || "telegram", ts: Date.now() });
+
+          if (botToken) {
+            await sendTelegramMessage(botToken, data.chat_id, finalText || "(empty reply)", {
+              replyToMessageId: data.reply_to_message_id,
+            });
+            if (data.status_msg_id) {
+              const deleted = await deleteTelegramMessage(botToken, data.chat_id, data.status_msg_id);
+              if (!deleted) {
+                await editTelegramMessage(
+                  botToken,
+                  data.chat_id,
+                  data.status_msg_id,
+                  formatTelegramProgressCard({
+                    phase: "DONE",
+                    model: cfg.model,
+                    elapsedMs: Date.now() - data.started_at,
+                    step: stepsDone,
+                    checkpoints: data.checkpoints,
+                    recentTools,
+                  }),
+                );
+              }
+            }
+          }
+          finished = true;
+          break;
+        } else {
+          throw new Error(`Unexpected WASM action: ${JSON.stringify(action)}`);
+        }
+      }
+
+      if (!finished) {
+        throw new Error(`Exceeded max_steps (${maxSteps}). Raise Max Steps in /admin → Models & Keys if needed.`);
+      }
+      if (checkpointed) {
+        await this.reconcileAlarm();
+      }
+    } catch (err) {
+      try {
+        if (session.stats().phase !== "idle") {
+          session.abort({ keepPartialText: true });
+        }
+        this.saveSnapshot(session);
+      } catch {}
+      if (isJobCancelled() || ac.signal.aborted) {
+        this.sql.exec("DELETE FROM runtime_jobs WHERE id = ?", job.id);
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        await finishWithError(msg);
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
+      await this.browserCdpSession.close();
+      await this.closeMcpClients(mcpClients);
+      session.destroy();
+      this.activeTelegramAbort = null;
+      this.telegramCancelRequested = false;
+      this.turnBusy = false;
+      this.setRunState("IDLE");
+    }
+  }
+
   private async runRuntimeJob(job: { id: string; owner: string; fn: string; payload: string; attempts: number }): Promise<void> {
+    if (job.owner === "telegram" && job.fn === "run_turn") {
+      await this.runTelegramTurnJob(job);
+      return;
+    }
     if (job.owner === "browser" && job.fn === "close_session") {
       if (this.turnBusy) {
         this.sql.exec("UPDATE runtime_jobs SET run_at = ? WHERE id = ?", Date.now() + 60_000, job.id);
@@ -1699,6 +2181,21 @@ export class ErebusAgent extends DurableObject<Env> {
           title: "THREAD REWOUND",
           text: `Removed **${rw.removed_turns}** turn(s) (${rw.removed_messages} messages). Remaining: ${rw.remaining_messages}.`,
           action: { type: "refresh_messages" },
+        };
+      }
+
+      case "stop":
+      case "cancel": {
+        const res = await this.cancelTelegramTasks();
+        return {
+          handled: true,
+          kind: "reply",
+          title: "TASK CONTROL",
+          text:
+            res.cancelled > 0 || res.was_running
+              ? `Stopped active/queued Telegram task(s) (cleared **${res.cancelled}** job(s)).`
+              : "No active or queued Telegram background tasks.",
+          action: { type: "refresh_status" },
         };
       }
 

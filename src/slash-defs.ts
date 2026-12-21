@@ -18,6 +18,7 @@ export const BUILTIN_SLASH_COMMANDS: SlashCommandInfo[] = [
   { name: "run", usage: "/run <alarm_id>", description: "Manually trigger an existing alarm right now", category: "alarms" },
   { name: "mcp", usage: "/mcp [probe <name>]", description: "List or live-probe mounted MCP rigs", category: "rig" },
   { name: "rewind", usage: "/rewind [n]", description: "Undo the last N conversation turns", category: "session" },
+  { name: "stop", usage: "/stop", description: "Cancel active or queued Telegram background turns", category: "session" },
   { name: "compact", usage: "/compact [instructions]", description: "Compact conversation context via LLM summary", category: "session" },
   { name: "reset", usage: "/reset", description: "Clear active thread (keeps SQLite memories & alarms)", category: "session" },
   { name: "agent", usage: "/agent <name>", description: "Switch active Durable Object persona instance", category: "persona" },
