@@ -9,6 +9,7 @@ import {
   type ZpiWasmSession,
 } from "./vendor/zpi-core.mjs";
 import { getWasmRuntime } from "./wasm-loader.ts";
+import { INBOUND_MCP_SERVER_INFO, INBOUND_MCP_TOOLS } from "./mcp-tools.mjs";
 import { safeEdgeWebFetch } from "./web-fetch.ts";
 import { BrowserCdpSession, browserTool, validateCdpEndpoint } from "./browser-cdp.ts";
 import { runEdgeShellWasm } from "./edge-shell-host.ts";
@@ -236,79 +237,6 @@ const BUILTIN_TOOLS: ZpiToolDefinition[] = [
         body: { type: "string", description: "Notification body text" },
       },
       required: ["title", "body"],
-      additionalProperties: false,
-    },
-  },
-];
-
-const INBOUND_MCP_TOOLS: ZpiToolDefinition[] = [
-  {
-    name: "erebus_memory_search",
-    description: "Search Erebus's durable long-term SQLite memories.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string" },
-        limit: { type: "integer", minimum: 1, maximum: 50 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "erebus_memory_save",
-    description: "Save a durable memory entry into Erebus's SQLite store.",
-    parameters: {
-      type: "object",
-      properties: {
-        title: { type: "string" },
-        content: { type: "string" },
-        tags: { type: "string" },
-      },
-      required: ["title", "content"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "erebus_schedule_list",
-    description: "List Erebus's scheduled autonomous Durable Object alarms.",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "erebus_schedule_create",
-    description: "Create a new Durable Object alarm for Erebus.",
-    parameters: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        prompt: { type: "string" },
-        delay_seconds: { type: "integer", minimum: 10 },
-        interval_seconds: { type: "integer", minimum: 0 },
-      },
-      required: ["name", "prompt"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "erebus_email_list",
-    description: "List or search recent emails stored in Erebus's Cloudflare Email Routing inbox.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string" },
-        limit: { type: "integer", minimum: 1, maximum: 30 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "erebus_ask",
-    description: "Send a prompt to Erebus's edge zpi-core.wasm session and return the assistant reply.",
-    parameters: {
-      type: "object",
-      properties: {
-        prompt: { type: "string" },
-      },
-      required: ["prompt"],
       additionalProperties: false,
     },
   },
@@ -3941,9 +3869,9 @@ export class ErebusAgent extends DurableObject<Env> {
   async handleInboundMcp(request: Request): Promise<Response> {
     const rt = await getWasmRuntime();
     const server = new ZpiMcpServer(rt, {
-      name: "erebus",
-      version: "0.2.0",
-      instructions: "Erebus edge personal agent MCP interface (memories, inbox emails, schedules, and ask).",
+      name: INBOUND_MCP_SERVER_INFO.name,
+      version: INBOUND_MCP_SERVER_INFO.version,
+      instructions: INBOUND_MCP_SERVER_INFO.instructions,
       tools: INBOUND_MCP_TOOLS,
       corsOrigins: ["*"],
       executeTool: async (call) => {

@@ -140,7 +140,10 @@ Erebus ships with a built-in single-user **OAuth 2.1 + PKCE + Dynamic Client Reg
 1. In **Gemini (`gemini.google.com` → Connected Apps → Add a custom app)**, **Claude Web**, or **ChatGPT Connectors**, enter your remote MCP URL directly: `https://<your-erebus-domain>/mcp`.
 2. Choose **OAuth** (Dynamic Client Registration works automatically — no manual Client ID/Secret needed).
 3. Approve the link on Erebus's **Blackwall Authorization screen** using your `EREBUS_TOKEN` (or 1-click if already unlocked via cookie).
-4. Manage or revoke connected OAuth apps anytime in **`/admin` → MCP Links**, or inspect and test the `/mcp` tools online via [Glama MCP Directory](https://glama.ai/mcp/servers) & [MCP Inspector](https://glama.ai/mcp/inspector).
+4. Manage or revoke connected OAuth apps anytime in **`/admin` → MCP Links**, or inspect and test the `/mcp` tools online via [Glama MCP Directory](https://glama.ai/mcp/servers/syuchua/erebus) & [MCP Inspector](https://glama.ai/mcp/inspector).
+5. **Local stdio MCP clients (Claude Desktop, Cursor, Windsurf)**: run the zero-dependency bridge `EREBUS_URL=https://<your-erebus-domain> EREBUS_TOKEN=<EREBUS_TOKEN> node scripts/mcp-stdio.mjs`.
+
+[![syuchua/erebus MCP server](https://glama.ai/mcp/servers/syuchua/erebus/badges/score.svg)](https://glama.ai/mcp/servers/syuchua/erebus)
 
 ---
 
